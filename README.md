@@ -1,0 +1,114 @@
+# huru-cam
+
+A small desktop wall for RTSP security cameras. Two cameras stacked, one filling
+the window on a keypress, and a tile that keeps saying what it is doing while a
+camera reboots.
+
+C++/Qt6 Quick + QML. Video is decoded by one `ffmpeg` child process per camera and
+drawn by a `QQuickPaintedItem`.
+
+![huru-cam showing two test-pattern cameras](docs/screenshot.png)
+
+*Built and verified with two test-pattern inputs while the real cameras were
+offline (`lavfi:testsrc2`, `lavfi:smptehdbars`).*
+
+## Requirements
+
+- Qt 6 (Core, Gui, Qml, Quick, QuickControls2)
+- `ffmpeg` in `PATH` (and `ffprobe`, for the CLI)
+
+## Build and run
+
+```bash
+bin/build
+./build/huru-cam
+```
+
+Install for the current user:
+
+```bash
+cmake --install build --prefix ~/.local
+```
+
+## Cameras
+
+The first launch writes two empty slots to
+`~/.config/huru-cam/cameras.toml` (mode 0600, because RTSP addresses usually carry
+a password):
+
+```toml
+[[camera]]
+name = "Front door"
+url = "rtsp://admin:password@192.168.1.50:554/stream1"
+transport = "tcp"
+```
+
+Press **C** in the window to edit the same list — names, addresses, and the RTSP
+transport. The file can also be edited by hand while the app is closed; the window
+rewrites it when you save from the pane, so comments are not preserved.
+
+`transport` only affects `rtsp://` cameras. **tcp** is the default and the one that
+survives Wi-Fi; choose **udp** only if a camera refuses TCP. Cameras are
+downscaled to at most 1280×720 at 15 fps for the wall — a 4K camera is not decoded
+at full size just to be shown in a tile.
+
+## Keys
+
+| Key | |
+| --- | --- |
+| `1`–`9` | one camera, filling the wall |
+| `0` / `Esc` | back to the wall |
+| `Enter` | solo the highlighted camera |
+| double click | solo the camera under the cursor |
+| `S` | save a PNG of every live camera (to `~/Pictures/HuruCam`) |
+| `R` | reconnect every camera now |
+| `C` | the camera list |
+| `F` | fullscreen, no chrome |
+| `?` | the key list |
+| `Q` | quit |
+
+## When a camera is not there
+
+A camera that is rebooting, unplugged, or on a Wi-Fi network that dropped is the
+normal case, not an exception. The tile shows the last ffmpeg error line (with any
+password redacted) and reconnects on its own: 2 s, 4 s, 8 s, 16 s, then every 30 s.
+A stream that goes silent for 15 s without closing is treated the same way.
+
+![both cameras with no address configured](docs/no-signal.png)
+
+Each tile keeps its place while a camera has no address yet, says what to press,
+and starts showing a picture as soon as one is saved — nothing is rearranged.
+
+## Command line
+
+```bash
+huru-cam list [--json]
+huru-cam probe [--transport tcp|udp] [--timeout 8] [--json] <url|index>
+huru-cam check [--timeout 8] [--json]
+huru-cam --version | --help
+```
+
+`probe` takes a camera index from the config or a URL. `check` probes every camera
+and exits 1 if any is unreachable, so a script can wait for them to come back.
+
+## Testing without a camera
+
+Any ffmpeg input works as a camera URL, so a test pattern stands in for hardware:
+
+```bash
+huru-cam probe "lavfi:testsrc2=size=1280x720:rate=15"
+```
+
+or put it in `cameras.toml` as a camera's `url` and the wall will show moving bars
+and a clock. That is exactly how the UI was exercised while the real cameras were
+offline.
+
+## Tests
+
+```bash
+bin/test
+```
+
+The tests cover the MJPEG frame splitter, RTSP argument construction (and the fact
+that a non-RTSP input must not get `-rtsp_transport`), URL password redaction,
+the camera file round-trip and its permissions, and the reconnect schedule.

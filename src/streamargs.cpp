@@ -1,0 +1,147 @@
+#include "streamargs.h"
+
+#include <QRegularExpression>
+#include <QUrl>
+
+namespace {
+
+bool isRtsp(const QString &scheme)
+{
+    return scheme == QLatin1String("rtsp") || scheme == QLatin1String("rtsps");
+}
+
+}  // namespace
+
+QString StreamArgs::scheme(const QString &url)
+{
+    const int separator = url.indexOf(QStringLiteral("://"));
+    if (separator > 0)
+        return url.left(separator).toLower();
+    // ffmpeg also accepts a bare path (a file) and pseudo-inputs such as
+    // "lavfi:testsrc2=...", neither of which has a scheme separator.
+    return QString();
+}
+
+bool StreamArgs::usable(const QString &url)
+{
+    const QString trimmed = url.trimmed();
+    return !trimmed.isEmpty() && trimmed != QLatin1String("rtsp://");
+}
+
+QStringList StreamArgs::ffmpeg(const QString &url, const QString &transport, int maxWidth,
+                               int maxHeight, int fps)
+{
+    QStringList arguments{
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-nostdin"),
+        // Only the errors: a camera that is down prints a line we can show, and
+        // the banner would otherwise be the last line the parser sees.
+        QStringLiteral("-loglevel"), QStringLiteral("error"),
+    };
+
+    const QString kind = scheme(url);
+    const bool rtsp = isRtsp(kind);
+    // "Never buffer" is what makes a live view live, but on a local file it makes
+    // ffmpeg read nothing at all (measured: zero frames, empty output) -- so it
+    // belongs to network inputs only, not to test patterns or files.
+    const bool network = rtsp || kind == QLatin1String("http") || kind == QLatin1String("https")
+        || kind == QLatin1String("rtmp") || kind == QLatin1String("rtmps");
+    if (network) {
+        arguments << QStringLiteral("-fflags") << QStringLiteral("nobuffer")
+                  << QStringLiteral("-flags") << QStringLiteral("low_delay");
+    }
+
+    if (rtsp) {
+        // TCP survives Wi-Fi; UDP is the camera's default and drops frames on a
+        // busy link. The socket timeout keeps a dead host from hanging forever.
+        arguments << QStringLiteral("-rtsp_transport")
+                  << (transport.compare(QLatin1String("udp"), Qt::CaseInsensitive) == 0
+                          ? QStringLiteral("udp")
+                          : QStringLiteral("tcp"))
+                  << QStringLiteral("-timeout") << QStringLiteral("10000000");
+    }
+
+    // ffmpeg does not route "lavfi:expr" through a protocol: the lavfi demuxer is
+    // selected with -f and takes the bare expression. That is how a test pattern
+    // stands in for a camera, so it has to work everywhere a camera URL does.
+    const bool lavfi = url.trimmed().startsWith(QLatin1String("lavfi:"));
+    // A file or test pattern decodes as fast as the CPU allows, which is not what
+    // a camera does; -re paces it to its own frame rate so a test camera behaves
+    // like the real thing (and the fps readout means something).
+    if (!network)
+        arguments << QStringLiteral("-re");
+    arguments << (lavfi ? QStringLiteral("-f") : QStringLiteral("-i"));
+    if (lavfi) {
+        arguments << QStringLiteral("lavfi") << QStringLiteral("-i")
+                  << url.trimmed().mid(6);
+    } else {
+        arguments << url.trimmed();
+    }
+    // Video only. A security camera's audio is either absent or noise, and
+    // decoding it would cost frames.
+    arguments << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn");
+
+    // Down-scale before encoding: a 4K camera would otherwise hand this app 25
+    // MB per frame to decode and upload. force_divisible_by=2 keeps the MJPEG
+    // encoder's yuvj420p happy on odd camera dimensions, and fps caps a 30 fps
+    // camera at a rate a monitoring wall actually needs.
+    const QString scale = QStringLiteral(
+        "scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=%3")
+                              .arg(maxWidth)
+                              .arg(maxHeight)
+                              .arg(fps);
+    arguments << QStringLiteral("-vf") << scale
+              << QStringLiteral("-q:v") << QStringLiteral("5")
+              << QStringLiteral("-c:v") << QStringLiteral("mjpeg")
+              // Cameras hand us limited-range yuv420p, and ffmpeg's MJPEG encoder
+              // refuses it ("Non full-range YUV is non-standard") -- which shows
+              // up as an encoder that opens and then encodes zero frames. Forcing
+              // the JPEG colour range is what makes a real camera's H.264 decode.
+              << QStringLiteral("-pix_fmt") << QStringLiteral("yuvj420p")
+              << QStringLiteral("-f") << QStringLiteral("mjpeg")
+              << QStringLiteral("pipe:1");
+    return arguments;
+}
+
+QStringList StreamArgs::ffprobe(const QString &url, const QString &transport, int timeoutSeconds)
+{
+    QStringList arguments{
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-v"), QStringLiteral("error"),
+    };
+
+    if (isRtsp(scheme(url))) {
+        arguments << QStringLiteral("-rtsp_transport")
+                  << (transport.compare(QLatin1String("udp"), Qt::CaseInsensitive) == 0
+                          ? QStringLiteral("udp")
+                          : QStringLiteral("tcp"))
+                  << QStringLiteral("-timeout")
+                  << QString::number(qMax(1, timeoutSeconds) * 1000000);
+    }
+
+    arguments << QStringLiteral("-select_streams") << QStringLiteral("v:0")
+              << QStringLiteral("-show_entries")
+              << QStringLiteral("stream=codec_name,width,height,avg_frame_rate")
+              << QStringLiteral("-of") << QStringLiteral("json")
+              << url.trimmed();
+    return arguments;
+}
+
+QString StreamArgs::redact(const QString &url)
+{
+    // Locate "scheme://user:password@" and replace everything between the
+    // slashes and the @. QUrl would be tidier but it normalises the rest of the
+    // URL (paths, query), and this string may be shown as the camera's address.
+    static const QRegularExpression credentials(
+        QStringLiteral(R"(^([A-Za-z][A-Za-z0-9+.-]*://)([^/@]*)@)"));
+    QRegularExpressionMatch match = credentials.match(url);
+    if (!match.hasMatch())
+        return url;
+    const QString userInfo = match.captured(2);
+    const int colon = userInfo.indexOf(QLatin1Char(':'));
+    const QString user = colon < 0 ? userInfo : userInfo.left(colon);
+    QString redacted = url;
+    redacted.replace(match.capturedStart(2), match.capturedLength(2),
+                     colon < 0 ? user : user + QStringLiteral(":***"));
+    return redacted;
+}
