@@ -7,10 +7,11 @@ camera reboots.
 C++/Qt6 Quick + QML. Video is decoded by one `ffmpeg` child process per camera and
 drawn by a `QQuickPaintedItem`.
 
-![huru-cam showing two test-pattern cameras](docs/screenshot.png)
+![huru-cam showing two camera feeds](docs/wall.png)
 
-*Built and verified with two test-pattern inputs while the real cameras were
-offline (`lavfi:testsrc2`, `lavfi:smptehdbars`).*
+*Illustrative feeds, captured from the app at 1220×820. The name, resolution and
+fps chips are the app's own; the test patterns used while the real cameras were
+offline are described under [Testing without a camera](#testing-without-a-camera).*
 
 ## Requirements
 
