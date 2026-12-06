@@ -30,6 +30,13 @@ Install for the current user:
 cmake --install build --prefix ~/.local
 ```
 
+On the hurunagus images it arrives as a package instead:
+
+```bash
+sudo dnf copr enable wegweg7979/huru-cam
+sudo dnf install huru-cam
+```
+
 ## Cameras
 
 The first launch writes two empty slots to

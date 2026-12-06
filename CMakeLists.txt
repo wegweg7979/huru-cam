@@ -61,7 +61,7 @@ set_tests_properties(huru-cam_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offsc
 
 include(GNUInstallDirs)
 install(TARGETS huru-cam RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES assets/huru-cam.desktop
+install(FILES pkgbuild/huru-cam.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES assets/huru-cam.svg
+install(FILES pkgbuild/huru-cam.svg
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
