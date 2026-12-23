@@ -518,6 +518,48 @@ private slots:
                  QStringLiteral("udp"));
     }
 
+    void streamDecodesATestPattern()
+    {
+        // The rest of the suite asserts the ffmpeg argv as strings; nothing proved
+        // the argv decodes. This starts the real child against a test pattern and
+        // waits for frames, which is the net under the four measured pipeline
+        // rules (-f lavfi -i <expr>, -re for non-network inputs, no -fflags
+        // nobuffer there, and a frame size that survives the scale filter).
+        if (QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty())
+            QSKIP("ffmpeg is not installed; the decode path cannot be exercised");
+
+        CameraStream stream;
+        Camera camera;
+        camera.name = QStringLiteral("Pattern");
+        camera.url = QStringLiteral("lavfi:testsrc2=size=320x180:rate=15");
+        stream.configure(camera);
+
+        int frames = 0;
+        int width = 0;
+        int height = 0;
+        QObject::connect(&stream, &CameraStream::frameReady, &stream,
+                         [&frames, &width, &height](const QImage &frame) {
+                             if (frame.isNull())
+                                 return;
+                             if (frames == 0) {
+                                 width = frame.width();
+                                 height = frame.height();
+                             }
+                             ++frames;
+                         });
+
+        stream.start();
+        // A read-only predicate: QTRY evaluates the expression more than once.
+        QTRY_VERIFY_WITH_TIMEOUT(frames > 0, 8000);
+        QCOMPARE(stream.state(), QStringLiteral("live"));
+        QCOMPARE(width, 320);
+        QCOMPARE(height, 180);
+        // More than one frame proves the child keeps streaming, not just starting.
+        QTRY_VERIFY_WITH_TIMEOUT(frames >= 3, 5000);
+        stream.stop();
+        QCOMPARE(stream.state(), QStringLiteral("stopped"));
+    }
+
     void hubDestroysReplacedStreamsOnlyAfterTheReset()
     {
         // ~CameraStream terminates its ffmpeg child and waits for the exit. Doing

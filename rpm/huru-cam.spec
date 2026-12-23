@@ -5,9 +5,10 @@
 # a QQuickPaintedItem, so Qt Multimedia is neither linked nor required -- which is
 # what keeps the build dependencies to base + declarative.
 #
-# COPR-safe: every dependency is a BuildRequires, the build needs no network, and
-# %check runs the suite offscreen (the tests spawn no ffmpeg: they use empty or
-# temporary camera lists).
+# COPR-safe: every dependency is a BuildRequires, and the build needs no network.
+# %check runs the suite offscreen; the tests use empty or temporary camera lists,
+# and the one that decodes a real ffmpeg input (a lavfi test pattern) skips
+# itself when ffmpeg is not installed, so the build never depends on it.
 
 Name:           huru-cam
 Version:        0.1.0

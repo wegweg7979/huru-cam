@@ -16,7 +16,10 @@ offline are described under [Testing without a camera](#testing-without-a-camera
 ## Requirements
 
 - Qt 6 (Core, Gui, Qml, Quick, QuickControls2)
-- `ffmpeg` in `PATH` (and `ffprobe`, for the CLI)
+- `ffmpeg` in `PATH` (and `ffprobe`, for the CLI). Fedora's `ffmpeg` — which is
+  `ffmpeg-free` — decodes H.264, but it has no HEVC decoder: an H.265 camera needs
+  the full `ffmpeg` from RPM Fusion, and the app says exactly that instead of
+  echoing ffmpeg's `no decoder found for: hevc`.
 
 ## Build and run
 
@@ -102,7 +105,10 @@ huru-cam --version | --help
 ```
 
 `probe` takes a camera index from the config or a URL. `check` probes every camera
-and exits 1 if any is unreachable, so a script can wait for them to come back.
+that has an address and exits 1 if any of those is unreachable, so a script can
+wait for them to come back. A slot you have not filled in yet is reported as
+`unused` (JSON: `configured: false`, `status: "unused"`) and is never a failure —
+`check` on a fresh install exits 0.
 
 ## Testing without a camera
 
@@ -127,5 +133,8 @@ that a non-RTSP input must not get `-rtsp_transport`), URL password redaction
 anywhere it appears in a line of ffmpeg output, the camera file round-trip, its
 permissions and its unreadable-file guard, hand-edited TOML variants (BOM,
 literal strings, header comments), the reconnect schedule and its jitter bounds,
-live theme watching, stream reuse for unchanged cameras, and asynchronous stop
-against a test double that ignores SIGTERM.
+live theme watching, stream reuse for unchanged cameras, asynchronous stop
+against a test double that ignores SIGTERM, the CLI faces (`list` as text and
+JSON, `check`'s exit codes and its unused-slot rule), and a real decode:
+`CameraStream` against a lavfi test pattern, which skips itself when `ffmpeg` is
+not installed.
