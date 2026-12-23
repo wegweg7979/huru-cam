@@ -518,6 +518,44 @@ private slots:
                  QStringLiteral("udp"));
     }
 
+    void hubDestroysReplacedStreamsOnlyAfterTheReset()
+    {
+        // ~CameraStream terminates its ffmpeg child and waits for the exit. Doing
+        // that between beginResetModel and endResetModel left the model mid-reset
+        // for as long as the child took, so the order here is the assertion.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CameraStore store(dir.filePath("cameras.toml"));
+        CameraHub hub(store);
+        QCOMPARE(hub.rowCount(), 2);
+
+        QObject *doomed = hub.stream(0);
+        QVERIFY(doomed != nullptr);
+
+        bool resetDone = false;
+        bool destroyedBeforeReset = false;
+        bool replaced = false;
+        QObject::connect(&hub, &QAbstractItemModel::modelReset, &hub,
+                         [&resetDone] { resetDone = true; });
+        QObject::connect(doomed, &QObject::destroyed, &hub, [&] {
+            replaced = true;
+            if (!resetDone)
+                destroyedBeforeReset = true;
+        });
+
+        QVariantList rows;
+        rows.append(QVariantMap{{QStringLiteral("name"), QStringLiteral("Renamed")},
+                                {QStringLiteral("url"), QString()},
+                                {QStringLiteral("transport"), QStringLiteral("tcp")}});
+        rows.append(QVariantMap{{QStringLiteral("name"), QStringLiteral("Camera 2")},
+                                {QStringLiteral("url"), QString()},
+                                {QStringLiteral("transport"), QStringLiteral("tcp")}});
+        QVERIFY(hub.apply(rows));
+
+        QVERIFY(replaced);
+        QVERIFY(!destroyedBeforeReset);
+    }
+
     void snapshotSkipsCamerasWithoutAPicture()
     {
         QTemporaryDir dir;

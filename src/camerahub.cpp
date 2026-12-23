@@ -312,10 +312,16 @@ void CameraHub::rebuild(const QVector<Camera> &cameras)
     }
     for (int row = m_cameras.size(); row < oldStreams.size(); ++row)
         obsolete.append(oldStreams.at(row));
-    qDeleteAll(obsolete);
 
     endResetModel();
     emit countChanged();
+
+    // Destroy the replaced and surplus streams only now: ~CameraStream terminates
+    // its ffmpeg child and waits for the exit, and doing that between
+    // beginResetModel and endResetModel left the model mid-reset -- with the view
+    // still holding its row data -- for as long as that wait took.
+    qDeleteAll(obsolete);
+    obsolete.clear();
 
     for (const int row : freshRows)
         wireRow(row);
