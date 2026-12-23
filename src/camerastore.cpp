@@ -10,40 +10,102 @@
 
 namespace {
 
-// `key = "value"` with an optional trailing comment. Values are simple strings;
-// escaping covers the quote and the backslash, nothing else.
+// `key = "value"` or `key = 'value'` (a TOML literal string, no escapes),
+// with an optional trailing comment. Group 2 is the double-quoted body (with
+// escapes still in it), group 3 the literal body; exactly one participates.
 const QRegularExpression &assignment()
 {
+    // The double-quoted body is escape-aware ((?:\\.|[^"\\])*) rather than
+    // "(.*)": a greedy body eats the closing quote whenever a trailing
+    // comment contains one ("the "east" gate").
     static const QRegularExpression re(
-        QStringLiteral(R"re(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"(.*)"\s*(?:#.*)?$)re"));
+        QStringLiteral(R"re(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*(?:#.*)?$)re"));
     return re;
 }
 
+// `[[camera]]` with optional inner whitespace and a trailing comment -- both
+// things hand editors routinely add to a header line.
+const QRegularExpression &cameraHeader()
+{
+    static const QRegularExpression re(
+        QStringLiteral(R"re(^\[\[\s*camera\s*\]\]\s*(?:#.*)?$)re"));
+    return re;
+}
+
+// Decodes TOML basic-string escapes. Unknown escapes keep the escaped
+// character (the old behaviour dropped the backslash and kept the letter,
+// which is at least predictable); \uXXXX / \UXXXXXXXX decode properly.
 QString unescape(const QString &value)
 {
     QString result;
     result.reserve(value.size());
-    bool escaped = false;
-    for (const QChar c : value) {
-        if (escaped) {
+    for (int i = 0; i < value.size(); ++i) {
+        const QChar c = value.at(i);
+        if (c != QLatin1Char('\\') || i + 1 >= value.size()) {
             result.append(c);
-            escaped = false;
-        } else if (c == QLatin1Char('\\')) {
-            escaped = true;
-        } else {
-            result.append(c);
+            continue;
+        }
+        const QChar escaped = value.at(++i);
+        switch (escaped.unicode()) {
+        case 'n':
+            result.append(QLatin1Char('\n'));
+            break;
+        case 't':
+            result.append(QLatin1Char('\t'));
+            break;
+        case 'r':
+            result.append(QLatin1Char('\r'));
+            break;
+        case 'u':
+        case 'U': {
+            const int digits = escaped == QLatin1Char('u') ? 4 : 8;
+            bool ok = false;
+            const uint code = value.mid(i + 1, digits).toUInt(&ok, 16);
+            if (ok && code <= 0x10FFFF) {
+                // Not QChar::fromRune: that is Qt 6.10+ and the build image
+                // carries an older Qt. Encode a surrogate pair by hand.
+                if (code <= 0xFFFF) {
+                    result.append(QChar(static_cast<ushort>(code)));
+                } else {
+                    const uint v = code - 0x10000;
+                    result.append(QChar(static_cast<ushort>(0xD800 + (v >> 10))));
+                    result.append(QChar(static_cast<ushort>(0xDC00 + (v & 0x3FF))));
+                }
+                i += digits;
+            } else {
+                result.append(escaped);
+            }
+            break;
+        }
+        default:
+            result.append(escaped);
+            break;
         }
     }
-    if (escaped)
-        result.append(QLatin1Char('\\'));
     return result;
 }
 
 QString escape(const QString &value)
 {
-    QString result = value;
-    result.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    result.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    QString result;
+    result.reserve(value.size() + 4);
+    for (const QChar c : value) {
+        const ushort u = c.unicode();
+        if (c == QLatin1Char('\\'))
+            result += QStringLiteral("\\\\");
+        else if (c == QLatin1Char('"'))
+            result += QStringLiteral("\\\"");
+        else if (c == QLatin1Char('\n'))
+            result += QStringLiteral("\\n");
+        else if (c == QLatin1Char('\t'))
+            result += QStringLiteral("\\t");
+        else if (c == QLatin1Char('\r'))
+            result += QStringLiteral("\\r");
+        else if (u < 0x20)
+            result += QStringLiteral("\\u%1").arg(u, 4, 16, QLatin1Char('0'));
+        else
+            result.append(c);
+    }
     return result;
 }
 
@@ -83,14 +145,32 @@ QVector<Camera> CameraStore::defaults()
 
 QVector<Camera> CameraStore::load()
 {
-    QFile file(m_path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    m_lastError.clear();
+
+    if (!QFileInfo::exists(m_path)) {
         // First run. Seeding the file is what makes the empty slots survive a
         // restart, and it puts the format in front of the user once, where it can
         // be edited by hand.
         const QVector<Camera> seeded = defaults();
         save(seeded);
         return seeded;
+    }
+
+    if (QFileInfo(m_path).isDir()) {
+        // Checked explicitly: QFile can open a directory read-only on Linux
+        // and would then parse as an empty (but error-free) config.
+        m_lastError = QStringLiteral("could not read %1: it is a directory").arg(m_path);
+        return {};
+    }
+
+    QFile file(m_path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        // The file is there but unreadable. Seeding over it (the old first-run
+        // path) would destroy the user's camera list -- passwords included --
+        // and save() happily replaces a write-only file. Report instead, and
+        // leave the bytes exactly as they are.
+        m_lastError = QStringLiteral("could not read %1: %2").arg(m_path, file.errorString());
+        return {};
     }
     return parse(QString::fromUtf8(file.readAll()));
 }
@@ -120,13 +200,20 @@ QVector<Camera> CameraStore::parse(const QString &text)
     Camera current;
     bool inCamera = false;
 
-    const QStringList lines = text.split(QLatin1Char('\n'));
+    // An editor that writes a UTF-8 BOM puts U+FEFF before the first line;
+    // trimmed() does not remove it, and a BOM'd first header would silently
+    // drop the first camera.
+    QString body = text;
+    if (body.startsWith(QChar(0xFEFF)))
+        body.remove(0, 1);
+
+    const QStringList lines = body.split(QLatin1Char('\n'));
     for (const QString &line : lines) {
         const QString trimmed = line.trimmed();
         if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#')))
             continue;
 
-        if (trimmed == QLatin1String("[[camera]]")) {
+        if (cameraHeader().match(trimmed).hasMatch()) {
             if (inCamera)
                 cameras.append(current);
             current = Camera();
@@ -142,7 +229,10 @@ QVector<Camera> CameraStore::parse(const QString &text)
             continue;
 
         const QString key = match.captured(1);
-        const QString value = unescape(match.captured(2));
+        // Group 2 = basic (double-quoted, escapes decoded); group 3 = literal
+        // (single-quoted, taken verbatim -- a backslash there is a backslash).
+        const QString value = match.capturedStart(2) >= 0 ? unescape(match.captured(2))
+                                                           : match.captured(3);
         if (key == QLatin1String("name"))
             current.name = value;
         else if (key == QLatin1String("url"))

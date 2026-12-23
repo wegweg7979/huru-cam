@@ -1,7 +1,6 @@
 #include "theme.h"
 
-#include "restartprocess.h"
-
+#include <QColor>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -30,7 +29,9 @@ const QRegularExpression &colorLine()
 QString valueFor(const QHash<QString, QString> &colors, const QString &key, const QString &fallback)
 {
     const QString value = colors.value(key);
-    return value.isEmpty() ? fallback : value;
+    // A theme is user-edited text; an unparseable colour would otherwise sail
+    // into QML and silently break every binding that uses it.
+    return value.isEmpty() || !QColor(value).isValid() ? fallback : value;
 }
 
 }  // namespace
@@ -49,28 +50,91 @@ Theme::Theme(const QString &currentDirectory, const QString &stateDirectory, QOb
     } else if (m_stateDirectory.isEmpty()) {
         m_stateDirectory = QFileInfo(m_currentDirectory).absolutePath() + QStringLiteral("/..");
     }
+    // An explicitly injected hyprctl (the tests) always polls; the default
+    // one only makes sense inside a Hyprland session, which is exactly where
+    // HYPRLAND_INSTANCE_SIGNATURE is set. Polling hyprctl on every other
+    // compositor is a pointless fork every five seconds.
+    const bool hyprctlInjected = !m_hyprctl.isEmpty();
     if (m_hyprctl.isEmpty())
         m_hyprctl = QStringLiteral("hyprctl");
+    const bool pollRounding = hyprctlInjected
+        || !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
 
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
+    // The watcher half of the pair: a theme switch rewrites colors.toml and
+    // re-points the `current` symlink, which surfaces here as file and
+    // directory changes. Debounce because a switch rewrites several files at
+    // once. (reload() re-arms the paths, since a replaced path is dropped by
+    // the watcher after it fires.)
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this,
+            [this](const QString &) { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString &) { m_debounce.start(); });
 
     // Hyprland's rounding can change at runtime (a theme may set it), and it is
-    // read through `hyprctl`, so poll it rather than watch a file.
+    // read through `hyprctl`, so poll it rather than watch a file. The poll is
+    // fully asynchronous: refreshRounding() only starts the process, the
+    // finished handler below parses its output, and m_roundingTimeout kills
+    // it if it overruns. (This used to waitForFinished() on the GUI thread,
+    // up to 1.2 s of frozen window every five seconds.)
     m_roundingPoll.setInterval(5000);
     connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
-    m_roundingPoll.start();
+    if (pollRounding)
+        m_roundingPoll.start();
+
+    m_roundingTimeout.setSingleShot(true);
+    m_roundingTimeout.setInterval(1200);
+    connect(&m_roundingTimeout, &QTimer::timeout, this, [this] {
+        if (m_roundingProcess.state() != QProcess::NotRunning)
+            m_roundingProcess.kill();
+    });
+    connect(&m_roundingProcess,
+            qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this](int exitCode, QProcess::ExitStatus status) {
+                m_roundingTimeout.stop();
+                if (status != QProcess::NormalExit || exitCode != 0)
+                    return;
+                const QJsonObject root =
+                    QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object();
+                if (!root.contains(QStringLiteral("int")))
+                    return;
+                const int radius = root.value(QStringLiteral("int")).toInt();
+                if (radius != m_radius) {
+                    m_radius = radius;
+                    emit changed();
+                }
+            });
+    connect(&m_roundingProcess, &QProcess::errorOccurred, this,
+            [this](QProcess::ProcessError error) {
+                if (error == QProcess::FailedToStart)
+                    m_roundingTimeout.stop();
+            });
 
     // Resolved once: Qt caches its font database per process, so this cannot
     // change under a running window (theme.h says why there is no NOTIFY).
     m_pixelFontFamily = pixelFamily(m_fontFamily);
 
     reload();
-    refreshRounding();
+    if (pollRounding)
+        refreshRounding();
 }
 
-Theme::~Theme() = default;
+Theme::~Theme()
+{
+    // Disconnect first: the finished lambda touches m_roundingTimeout and
+    // friends, which are destroyed before the QProcess member that might
+    // emit the signal. A hung hyprctl gets a kill and a bounded wait here --
+    // the one place a synchronous wait is acceptable, at exit.
+    m_roundingTimeout.stop();
+    m_roundingPoll.stop();
+    disconnect(&m_roundingProcess, nullptr, this, nullptr);
+    if (m_roundingProcess.state() != QProcess::NotRunning) {
+        m_roundingProcess.kill();
+        m_roundingProcess.waitForFinished(500);
+    }
+}
 
 QString Theme::pixelFamily(const QString &fallback)
 {
@@ -78,7 +142,7 @@ QString Theme::pixelFamily(const QString &fallback)
     // also be installed per user, but this app is published from a COPR too -- on
     // a machine without it, asking for the family by name would silently draw in
     // whatever Qt falls back to. So ask the font database, and when the answer is
-    // no, hand back the shell's own font. A headless run (the tests, --status) has
+    // no, hand back the shell's own font. A headless run (the tests) has
     // no GUI application, and QFontDatabase would only warn there.
     if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance()))
         return fallback;
@@ -161,21 +225,9 @@ void Theme::refreshRounding()
         qWarning().noquote() << "huru-cam: hyprctl is still running; skipping this rounding poll";
         return;
     }
+    // Fire and forget: the finished handler in the constructor parses the
+    // reply, and m_roundingTimeout kills the process if it overruns. Nothing
+    // here may block -- this runs on a 5 s GUI-thread timer.
     m_roundingProcess.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"), QStringLiteral("decoration:rounding")});
-    if (!m_roundingProcess.waitForFinished(1200)) {
-        m_roundingProcess.kill();
-        // Wait for the kill to be reaped. Returning while the object still reads
-        // Running is wrong in two ways: the process is left behind, and the next
-        // poll is skipped by the guard above as if a poll were still in flight.
-        m_roundingProcess.waitForFinished(500);
-        return;
-    }
-    const QJsonObject root = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object();
-    if (!root.contains(QStringLiteral("int")))
-        return;
-    const int radius = root.value(QStringLiteral("int")).toInt();
-    if (radius != m_radius) {
-        m_radius = radius;
-        emit changed();
-    }
+    m_roundingTimeout.start();
 }

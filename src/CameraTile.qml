@@ -13,6 +13,7 @@ Item {
     property int cameraIndex: -1
     property bool current: false
     property bool soloed: false
+    property bool fullscreen: false
 
     signal picked()
     signal soloRequested()
@@ -45,9 +46,23 @@ Item {
         }
     }
 
+    // A reused stream (unchanged across a pane save) already holds its last
+    // frame; seed the fresh delegate with it instead of blanking until the
+    // next frame arrives.
+    Component.onCompleted: {
+        if (tile.stream) {
+            const frame = tile.stream.lastFrame()
+            if (frame && frame.width > 0)
+                view.setFrame(frame)
+        }
+    }
+
     MouseArea {
         anchors.fill: parent
         preventStealing: true
+        hoverEnabled: true
+        // A fullscreen wall is for looking at, not pointing at.
+        cursorShape: tile.fullscreen ? Qt.BlankCursor : Qt.ArrowCursor
         onClicked: tile.picked()
         onDoubleClicked: tile.soloRequested()
     }

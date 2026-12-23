@@ -29,8 +29,16 @@ public:
     // Reads the file. When it does not exist yet, two empty camera slots are
     // written so the next launch opens on something the user can fill in rather
     // than an empty window. A file that exists but holds no cameras is honoured
-    // as it is -- an empty window is a legitimate choice.
+    // as it is -- an empty window is a legitimate choice. A file that exists
+    // but cannot be read is NEVER treated as a first run and never overwritten
+    // with the seeded defaults: load() returns no cameras and lastError()
+    // says why, so an unreadable config (permissions, a directory in its
+    // place) cannot silently destroy the user's camera list.
     QVector<Camera> load();
+
+    // Why the last load() gave up on an existing file; empty when it read (or
+    // seeded) fine.
+    QString lastError() const { return m_lastError; }
 
     // Writes the whole file atomically (0600: URLs often carry a password).
     bool save(const QVector<Camera> &cameras) const;
@@ -45,4 +53,5 @@ public:
 
 private:
     QString m_path;
+    QString m_lastError;
 };

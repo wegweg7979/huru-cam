@@ -36,6 +36,13 @@ Rectangle {
             }
 
             Text {
+                text: qsTr("version %1").arg(appVersion)
+                color: theme.muted
+                font.pixelSize: 11
+                font.family: theme.fontFamily
+            }
+
+            Text {
                 text: qsTr("Keyboard")
                 color: theme.accent
                 font.pixelSize: 17
@@ -86,8 +93,8 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 text: qsTr("Each camera is decoded by its own ffmpeg process over TCP. When a camera "
-                           + "disappears the tile says so and reconnects on its own — 2 s, then 4, 8, "
-                           + "16, and every 30 s after that.")
+                           + "disappears the tile says so and reconnects on its own — roughly 2 s, "
+                           + "then 4, 8, 16, and every 30 s after that (with a little jitter).")
                 color: theme.muted
                 font.pixelSize: 11
                 font.family: theme.fontFamily

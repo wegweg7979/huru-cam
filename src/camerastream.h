@@ -45,16 +45,22 @@ public:
     double fps() const { return m_fps; }
     QString resolution() const;
 
-    QImage lastFrame() const { return m_lastFrame; }
+    // Invokable so a freshly created tile can seed itself with the frame the
+    // stream already holds (the hub reuses unchanged streams across a model
+    // reset; without this the tile would blank until the next frame).
+    Q_INVOKABLE QImage lastFrame() const { return m_lastFrame; }
 
     // Begin connecting (and keep reconnecting). Called by the hub for every
     // camera; a camera with no URL stays Idle and says so.
     void start();
     void stop();
 
-    // 2 s, 4 s, 8 s, 16 s, then every 30 s. `attempt` is 1-based. Static so the
+    // Nominally 2 s, 4 s, 8 s, 16 s, then every 30 s, with ±20% jitter (capped
+    // at 30 s) so cameras that dropped together do not all retry in lockstep
+    // forever. `attempt` is 1-based. A jitter fraction in [0, 1] may be passed
+    // for deterministic tests; negative means "roll one". Static so the
     // schedule is a tested rule rather than a number buried in a timer.
-    static int retryDelayMs(int attempt);
+    static int retryDelayMs(int attempt, double jitterFraction = -1.0);
 
 public slots:
     void restart();
@@ -73,6 +79,19 @@ private:
     void onStandardError();
     void onFrame(const QImage &frame);
     void scheduleRetry(const QString &why);
+    // Asks the child to exit (SIGTERM, then repeated SIGKILL if it lingers)
+    // and records what happens next, without ever blocking the caller: when
+    // the exit arrives, onFinished spawns again if `startAfter` was set.
+    void terminateProcess(bool startAfter);
+    void processStderrLine(const QString &rawLine);
+    void flushStderrBuffer();
+    void recordFrameTime(qint64 nowMs);
+    // Drops the held frame *and* tells the view, so a dead camera's last
+    // picture cannot linger on screen looking live.
+    void clearFrame();
+    // Prunes frame timestamps older than the fps window and recomputes m_fps
+    // (0 once the stream has gone quiet, however briefly).
+    void pruneFrameTimes(qint64 nowMs);
     void setState(State state);
     void setDetail(const QString &detail);
     void cancelRetry();
@@ -86,9 +105,16 @@ private:
     QTimer m_retryTimer;
     QTimer m_staleTimer;
     QTimer m_statsTimer;
+    // Escalates a stop that the child ignores: SIGTERM first, then SIGKILL
+    // repeated until the exit actually arrives.
+    QTimer m_killTimer;
 
     int m_attempt = 0;
     int m_retryDelayMs = 0;
+    // When the current run first went live (on m_clock's scale), or -1. The
+    // retry ladder only resets after the stream has been stable this long --
+    // one stray frame must not teach a flapping camera to hammer us at 2 s.
+    qint64 m_liveSinceMs = -1;
     QElapsedTimer m_clock;
     QVector<qint64> m_frameTimes;
     QImage m_lastFrame;
@@ -97,5 +123,16 @@ private:
     // Set when this class itself is taking the process down (stop, restart, the
     // stale watchdog): the resulting `finished` must not schedule a retry.
     bool m_killing = false;
+    // A start requested while the old child is still exiting; onFinished
+    // spawns the replacement instead of dropping the request on the floor
+    // (QProcess::start on a running process is a silent no-op).
+    bool m_pendingStart = false;
+    bool m_stopping = false;   // SIGTERM sent, exit not yet arrived
+    bool m_killSent = false;   // SIGKILL sent at least once
     QString m_stderrLine;
+    // Bytes of stderr not yet ended by a newline. Chunk boundaries are
+    // arbitrary; committing a partial line made the detail text flicker with
+    // fragments, so lines are only processed whole (flushStderrBuffer handles
+    // a final unterminated line when the process exits).
+    QString m_stderrBuffer;
 };

@@ -82,11 +82,15 @@ QStringList StreamArgs::ffmpeg(const QString &url, const QString &transport, int
     arguments << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn");
 
     // Down-scale before encoding: a 4K camera would otherwise hand this app 25
-    // MB per frame to decode and upload. force_divisible_by=2 keeps the MJPEG
-    // encoder's yuvj420p happy on odd camera dimensions, and fps caps a 30 fps
-    // camera at a rate a monitoring wall actually needs.
+    // MB per frame to decode and upload. min(iw/ih) keeps a small camera at its
+    // native size -- a bare scale=1280:720 with decrease would *upscale* a
+    // 320x240 doorbell to 960x720 (measured), tripling the pixels for nothing.
+    // force_divisible_by=2 keeps the MJPEG encoder's yuvj420p happy on odd
+    // camera dimensions, and fps caps a 30 fps camera at a rate a monitoring
+    // wall actually needs.
     const QString scale = QStringLiteral(
-        "scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=%3")
+        "scale='min(%1,iw)':'min(%2,ih)':force_original_aspect_ratio=decrease:"
+        "force_divisible_by=2,fps=%3")
                               .arg(maxWidth)
                               .arg(maxHeight)
                               .arg(fps);
@@ -129,19 +133,31 @@ QStringList StreamArgs::ffprobe(const QString &url, const QString &transport, in
 
 QString StreamArgs::redact(const QString &url)
 {
-    // Locate "scheme://user:password@" and replace everything between the
-    // slashes and the @. QUrl would be tidier but it normalises the rest of the
-    // URL (paths, query), and this string may be shown as the camera's address.
+    // Locate every "scheme://user:password@" anywhere in the string and replace
+    // the password with "***", keeping the user. QUrl would be tidier but it
+    // normalises the rest of the URL (paths, query), and this string may be
+    // ffmpeg error text rather than a URL at all ("Error opening input file
+    // rtsp://admin:secret@host/..." -- measured), so the match must not be
+    // anchored to the start. The authority segment is greedy up to the last
+    // "@" before the first "/", so a password containing an unencoded "@"
+    // ("p@ss") is hidden whole instead of leaking its tail.
     static const QRegularExpression credentials(
-        QStringLiteral(R"(^([A-Za-z][A-Za-z0-9+.-]*://)([^/@]*)@)"));
-    QRegularExpressionMatch match = credentials.match(url);
-    if (!match.hasMatch())
-        return url;
-    const QString userInfo = match.captured(2);
-    const int colon = userInfo.indexOf(QLatin1Char(':'));
-    const QString user = colon < 0 ? userInfo : userInfo.left(colon);
-    QString redacted = url;
-    redacted.replace(match.capturedStart(2), match.capturedLength(2),
-                     colon < 0 ? user : user + QStringLiteral(":***"));
+        QStringLiteral(R"re(([A-Za-z][A-Za-z0-9+.-]*://)([^/\s'"]*)@)re"));
+
+    QString redacted;
+    int last = 0;
+    QRegularExpressionMatchIterator matches = credentials.globalMatch(url);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        redacted.append(url.mid(last, match.capturedStart() - last));
+        const QString userInfo = match.captured(2);
+        const int colon = userInfo.indexOf(QLatin1Char(':'));
+        redacted.append(match.captured(1));
+        redacted.append(colon < 0 ? userInfo
+                                  : userInfo.left(colon) + QStringLiteral(":***"));
+        redacted.append(QLatin1Char('@'));
+        last = match.capturedEnd();
+    }
+    redacted.append(url.mid(last));
     return redacted;
 }

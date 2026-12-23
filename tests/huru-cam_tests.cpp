@@ -1,7 +1,10 @@
 #include <QBuffer>
+#include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -10,8 +13,17 @@
 #include "camerastream.h"
 #include "mjpegparser.h"
 #include "streamargs.h"
+#include "theme.h"
 
 namespace {
+
+bool writeTextFile(const QString &path, const QByteArray &contents)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return false;
+    return file.write(contents) == contents.size();
+}
 
 QByteArray jpeg(int width, int height, const QColor &colour)
 {
@@ -85,6 +97,35 @@ private slots:
                  QStringLiteral("rtsp://192.168.1.50/stream1"));
     }
 
+    void redactHidesPasswordsAnywhereInALine()
+    {
+        // ffmpeg's own error lines carry the URL mid-sentence, after words
+        // like "Error opening input file" (measured against ffmpeg 8). An
+        // anchored-at-start pattern leaves those passwords fully visible.
+        QCOMPARE(StreamArgs::redact(
+                     QStringLiteral("Error opening input file rtsp://admin:hunter2@192.168.1.50/stream1.")),
+                 QStringLiteral("Error opening input file rtsp://admin:***@192.168.1.50/stream1."));
+        QCOMPARE(StreamArgs::redact(QStringLiteral(
+                     "[tcp @ 0x1] Opening 'rtsp://admin:hunter2@cam/stream1' for reading")),
+                 QStringLiteral("[tcp @ 0x1] Opening 'rtsp://admin:***@cam/stream1' for reading"));
+
+        // Every credential in the string, not just the first.
+        const QString both = StreamArgs::redact(
+            QStringLiteral("rtsp://a:one@h1/x rtsp://b:two@h2/y"));
+        QVERIFY(!both.contains(QStringLiteral("one")));
+        QVERIFY(!both.contains(QStringLiteral("two")));
+        QCOMPARE(both.count(QStringLiteral("***")), 2);
+
+        // An unencoded "@" in the password: the whole password goes, not just
+        // the part before the inner "@".
+        QCOMPARE(StreamArgs::redact(QStringLiteral("rtsp://admin:p@ss@host/stream1")),
+                 QStringLiteral("rtsp://admin:***@host/stream1"));
+
+        // An "@" in the path is not credentials and stays alone.
+        QCOMPARE(StreamArgs::redact(QStringLiteral("rtsp://192.168.1.50/stream@2")),
+                 QStringLiteral("rtsp://192.168.1.50/stream@2"));
+    }
+
     void ffmpegArgumentsForRtsp()
     {
         const QStringList tcp = StreamArgs::ffmpeg(
@@ -96,6 +137,19 @@ private slots:
         QVERIFY(tcp.contains(QStringLiteral("mjpeg")));
         QVERIFY(tcp.contains(QStringLiteral("yuvj420p")));
         QCOMPARE(tcp.last(), QStringLiteral("pipe:1"));
+
+        // min(iw/ih) is what stops a small camera being upscaled to fill the
+        // box: bare scale=1280:720 turns 320x240 into 960x720 (measured).
+        QCOMPARE(tcp.at(tcp.indexOf(QStringLiteral("-vf")) + 1),
+                 QStringLiteral("scale='min(1280,iw)':'min(720,ih)':"
+                                "force_original_aspect_ratio=decrease:"
+                                "force_divisible_by=2,fps=15"));
+        const QStringList small = StreamArgs::ffmpeg(
+            QStringLiteral("rtsp://cam/stream"), QStringLiteral("tcp"), 640, 360, 10);
+        QCOMPARE(small.at(small.indexOf(QStringLiteral("-vf")) + 1),
+                 QStringLiteral("scale='min(640,iw)':'min(360,ih)':"
+                                "force_original_aspect_ratio=decrease:"
+                                "force_divisible_by=2,fps=10"));
 
         const QStringList udp = StreamArgs::ffmpeg(
             QStringLiteral("rtsp://cam/stream"), QStringLiteral("udp"));
@@ -169,6 +223,40 @@ private slots:
         QVERIFY(!parsed.at(1).configured());
     }
 
+    void storeToleratesTomlVariants()
+    {
+        // Things hand editors routinely do that used to lose cameras
+        // silently: a BOM, a comment on the header line, single-quoted
+        // literal strings, and \t-style escapes in double-quoted strings.
+        const QString text = QStringLiteral(
+            "\uFEFF[[camera]] # front door\n"
+            "name = 'Gate \\n literal'\n"
+            "url = 'rtsp://cam/gate'\n"
+            "transport = 'udp'\n"
+            "\n"
+            "[[ camera ]] # shed\n"
+            "name = \"Shed\\tpath\" # the \"east\" path\n"
+            "url = \"rtsp://cam/shed\"\n");
+        const QVector<Camera> parsed = CameraStore::parse(text);
+        QCOMPARE(parsed.size(), 2);
+        // Literal strings take backslashes verbatim...
+        QCOMPARE(parsed.at(0).name, QStringLiteral("Gate \\n literal"));
+        QCOMPARE(parsed.at(0).url, QStringLiteral("rtsp://cam/gate"));
+        QCOMPARE(parsed.at(0).transport, QStringLiteral("udp"));
+        // ...while basic strings decode their escapes.
+        QCOMPARE(parsed.at(1).name, QStringLiteral("Shed\tpath"));
+        QCOMPARE(parsed.at(1).url, QStringLiteral("rtsp://cam/shed"));
+
+        // And our own writer escapes control characters so they round-trip
+        // instead of spraying raw newlines into the file.
+        QVector<Camera> cameras;
+        cameras.append({QStringLiteral("A\tB\nC"), QStringLiteral("rtsp://cam/x"),
+                        QStringLiteral("tcp")});
+        const QVector<Camera> roundTripped = CameraStore::parse(CameraStore::serialize(cameras));
+        QCOMPARE(roundTripped.size(), 1);
+        QCOMPARE(roundTripped.at(0).name, cameras.at(0).name);
+    }
+
     void storeSeedsAndProtectsTheFile()
     {
         QTemporaryDir dir;
@@ -193,14 +281,140 @@ private slots:
         QCOMPARE(store.load().at(0).url, QStringLiteral("rtsp://cam/front"));
     }
 
+    void storeLoadLeavesAnUnreadablePathAlone()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // A directory where the config file should be: exists, never readable
+        // as a file. The old load() treated any open failure as a first run
+        // and seeded over the path; now it must report and leave it alone.
+        const QString path = dir.filePath("cameras.toml");
+        QVERIFY(QDir().mkpath(path));
+        CameraStore store(path);
+        QVERIFY(store.load().isEmpty());
+        QVERIFY(!store.lastError().isEmpty());
+        QVERIFY(QFileInfo(path).isDir());
+
+        // The hub surfaces the same error instead of silently showing an
+        // empty wall.
+        CameraHub hub(store);
+        QCOMPARE(hub.rowCount(), 0);
+        QVERIFY(!hub.configError().isEmpty());
+
+        // And a write-only regular file keeps its bytes: load() must not
+        // replace it with the seeded defaults.
+        const QString contents = QStringLiteral(
+            "[[camera]]\nname = \"Gate\"\nurl = \"rtsp://cam/gate\"\ntransport = \"tcp\"\n");
+        const QString filePath = dir.filePath("real.toml");
+        QVERIFY(writeTextFile(filePath, contents.toUtf8()));
+        QVERIFY(QFile::setPermissions(filePath, QFile::WriteOwner));
+        CameraStore limited(filePath);
+        const QVector<Camera> seen = limited.load();
+        QVERIFY(QFile::setPermissions(filePath, QFile::ReadOwner | QFile::WriteOwner));
+        // A privileged test runner (root) reads write-only files anyway; the
+        // directory case above still covers the guard there.
+        const bool privileged = seen.size() == 1 && limited.lastError().isEmpty();
+        if (!privileged) {
+            QVERIFY(seen.isEmpty());
+            QVERIFY(!limited.lastError().isEmpty());
+            QFile after(filePath);
+            QVERIFY(after.open(QIODevice::ReadOnly | QIODevice::Text));
+            QCOMPARE(QString::fromUtf8(after.readAll()), contents);
+        }
+    }
+
+    void themeFollowsColourChanges()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString state = dir.path();
+        const QString current = state + QStringLiteral("/current/theme");
+        QVERIFY(QDir().mkpath(current));
+        const QString colorsPath = current + QStringLiteral("/colors.toml");
+        QVERIFY(writeTextFile(colorsPath,
+                              "accent = \"#112233\"\nbackground = \"banana\"\n"));
+
+        // "true" as the hyprctl stand-in: exits 0 with no output, so the
+        // rounding poll finds no "int" and leaves the radius alone.
+        Theme theme(current, state, nullptr, QStringLiteral("true"));
+        QCOMPARE(theme.accent(), QStringLiteral("#112233"));
+        // An unparseable colour falls back instead of reaching QML.
+        QCOMPARE(theme.background(), QStringLiteral("#1a1b26"));
+
+        QSignalSpy changed(&theme, &Theme::changed);
+        QVERIFY(changed.isValid());
+        QVERIFY(writeTextFile(colorsPath, "accent = \"#445566\"\n"));
+
+        // The watcher -> debounce -> reload path. This is the regression test
+        // for the watcher having never been connected to anything.
+        QVERIFY(changed.wait(3000));
+        QCOMPARE(theme.accent(), QStringLiteral("#445566"));
+    }
+
     void retryBackoffIsBounded()
     {
-        QCOMPARE(CameraStream::retryDelayMs(1), 2000);
-        QCOMPARE(CameraStream::retryDelayMs(2), 4000);
-        QCOMPARE(CameraStream::retryDelayMs(3), 8000);
-        QCOMPARE(CameraStream::retryDelayMs(4), 16000);
-        QCOMPARE(CameraStream::retryDelayMs(5), 30000);
-        QCOMPARE(CameraStream::retryDelayMs(60), 30000);
+        // Mid-jitter (fraction 0.5) is exactly the nominal ladder.
+        QCOMPARE(CameraStream::retryDelayMs(1, 0.5), 2000);
+        QCOMPARE(CameraStream::retryDelayMs(2, 0.5), 4000);
+        QCOMPARE(CameraStream::retryDelayMs(3, 0.5), 8000);
+        QCOMPARE(CameraStream::retryDelayMs(4, 0.5), 16000);
+        QCOMPARE(CameraStream::retryDelayMs(5, 0.5), 30000);
+        QCOMPARE(CameraStream::retryDelayMs(60, 0.5), 30000);
+
+        // ±20% jitter, still capped at 30 s (not 36 s) at the top step.
+        QCOMPARE(CameraStream::retryDelayMs(1, 0.0), 1600);
+        QCOMPARE(CameraStream::retryDelayMs(1, 1.0), 2400);
+        QCOMPARE(CameraStream::retryDelayMs(5, 0.0), 24000);
+        QCOMPARE(CameraStream::retryDelayMs(5, 1.0), 30000);
+
+        // The random path (no fraction supplied) stays inside those bounds.
+        const int nominal[] = {2000, 4000, 8000, 16000, 30000, 30000};
+        for (int attempt = 1; attempt <= 6; ++attempt) {
+            const int base = nominal[attempt - 1];
+            const int floorMs = qMin(30000, int(base * 0.8));
+            for (int roll = 0; roll < 50; ++roll) {
+                const int delay = CameraStream::retryDelayMs(attempt);
+                QVERIFY(delay >= floorMs);
+                QVERIFY(delay <= 30000);
+            }
+        }
+    }
+
+    void streamStopDoesNotBlockOnAChildThatIgnoresTerm()
+    {
+        // A stand-in "ffmpeg" that ignores SIGTERM and never produces a
+        // frame. stop() used to terminate()+waitForFinished() on the GUI
+        // thread -- 400 ms minimum here, over a second if the kill then
+        // failed -- so this asserts the asynchronous contract: stop()
+        // returns at once and reports Stopped, and the exit (when the
+        // destructor's final SIGKILL lands) is swallowed quietly.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString script = dir.filePath("ffmpeg");
+        QVERIFY(writeTextFile(script, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n"));
+        QVERIFY(QFile::setPermissions(
+            script, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", dir.path().toUtf8() + ":" + oldPath);
+        {
+            CameraStream stream;
+            Camera camera;
+            camera.name = QStringLiteral("Fake");
+            camera.url = QStringLiteral("rtsp://cam/stream");
+            stream.configure(camera);
+            stream.start();
+            QCOMPARE(stream.state(), QStringLiteral("connecting"));
+
+            QElapsedTimer timer;
+            timer.start();
+            stream.stop();
+            QVERIFY(timer.elapsed() < 300);
+            QCOMPARE(stream.state(), QStringLiteral("stopped"));
+            // ~CameraStream runs at the end of this scope.
+        }
+        qputenv("PATH", oldPath);
     }
 
     void hubAppliesAndSavesTheCameraList()
@@ -230,6 +444,37 @@ private slots:
         QCOMPARE(onDisk.size(), 1);
         QCOMPARE(onDisk.at(0).name, QStringLiteral("Gate"));
         QCOMPARE(onDisk.at(0).transport, QStringLiteral("udp"));
+    }
+
+    void hubReusesUnchangedStreams()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CameraStore store(dir.filePath("cameras.toml"));
+        CameraHub hub(store);
+        QCOMPARE(hub.rowCount(), 2);
+
+        QObject *firstBefore = hub.stream(0);
+        QObject *secondBefore = hub.stream(1);
+        QVERIFY(firstBefore != nullptr && secondBefore != nullptr);
+
+        // Row 0 identical to the seeded camera; row 1 changes only its
+        // transport (still no URL, so no ffmpeg is spawned by the test).
+        QVariantList rows;
+        rows.append(QVariantMap{{QStringLiteral("name"), QStringLiteral("Camera 1")},
+                                {QStringLiteral("url"), QString()},
+                                {QStringLiteral("transport"), QStringLiteral("tcp")}});
+        rows.append(QVariantMap{{QStringLiteral("name"), QStringLiteral("Camera 2")},
+                                {QStringLiteral("url"), QString()},
+                                {QStringLiteral("transport"), QStringLiteral("udp")}});
+        QVERIFY(hub.apply(rows));
+
+        // The untouched row keeps the very same stream object (and thus its
+        // process, frame and wiring); the changed row got a fresh one.
+        QCOMPARE(hub.stream(0), firstBefore);
+        QVERIFY(hub.stream(1) != secondBefore);
+        QCOMPARE(hub.data(hub.index(1), CameraHub::TransportRole).toString(),
+                 QStringLiteral("udp"));
     }
 
     void snapshotSkipsCamerasWithoutAPicture()

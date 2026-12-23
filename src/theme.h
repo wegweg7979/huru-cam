@@ -106,4 +106,7 @@ private:
     QString m_hyprctl;
     QProcess m_roundingProcess;
     QTimer m_roundingPoll;
+    // Kills a hyprctl poll that overruns; the poll itself is asynchronous
+    // (see refreshRounding), so a hung hyprctl can never freeze the window.
+    QTimer m_roundingTimeout;
 };

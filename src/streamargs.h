@@ -21,7 +21,9 @@ QStringList ffprobe(const QString &url, const QString &transport, int timeoutSec
 
 // The URL without its password, safe for a status line, a journal line or an
 // errored ffmpeg line echoed into the window. Cameras are usually addressed as
-// rtsp://admin:secret@host/..., so this is not cosmetic.
+// rtsp://admin:secret@host/..., so this is not cosmetic. Works anywhere in the
+// string, not just at the start: ffmpeg's own error lines carry the URL
+// mid-sentence, after "Error opening input file " and the like.
 QString redact(const QString &url);
 
 // "rtsp", "lavfi", "file", "" -- lowercased scheme, for the transport decision.

@@ -13,7 +13,14 @@ endif()
 # image does not carry, and its ffmpeg backend will not let the app choose the
 # RTSP transport. Cameras are decoded by ffmpeg child processes instead
 # (CameraStream), so the only build needs are Qt base, declarative and controls.
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2)
+
+# Qt Test is only needed to build the tests; a plain release build should not
+# have to install it.
+option(HURUCAM_BUILD_TESTS "Build the test suite" ON)
+if(HURUCAM_BUILD_TESTS)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
 
 # Everything but main.cpp goes into a static library, so the tests link the same
 # code the window runs.
@@ -27,6 +34,9 @@ target_compile_options(hurucam_core PUBLIC -Wall -Wextra)
 
 qt_add_executable(huru-cam src/main.cpp)
 target_link_libraries(huru-cam PRIVATE hurucam_core)
+# The one version string: project(VERSION) above. main.cpp's --version and
+# the QML appVersion both come from this instead of a second literal to drift.
+target_compile_definitions(huru-cam PRIVATE HURUCAM_VERSION="${PROJECT_VERSION}")
 
 set(hurucam_qml_files
   Main.qml
@@ -53,11 +63,13 @@ qt_add_qml_module(huru-cam
   OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/HuruCam
   QML_FILES ${hurucam_qml_sources})
 
-enable_testing()
-add_executable(huru-cam_tests tests/huru-cam_tests.cpp)
-target_link_libraries(huru-cam_tests PRIVATE hurucam_core Qt6::Test)
-add_test(NAME huru-cam_tests COMMAND huru-cam_tests)
-set_tests_properties(huru-cam_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+if(HURUCAM_BUILD_TESTS)
+  enable_testing()
+  add_executable(huru-cam_tests tests/huru-cam_tests.cpp)
+  target_link_libraries(huru-cam_tests PRIVATE hurucam_core Qt6::Test)
+  add_test(NAME huru-cam_tests COMMAND huru-cam_tests)
+  set_tests_properties(huru-cam_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS huru-cam RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

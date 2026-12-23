@@ -9,8 +9,6 @@
 # %check runs the suite offscreen (the tests spawn no ffmpeg: they use empty or
 # temporary camera lists).
 
-%global debug_package %{nil}
-
 Name:           huru-cam
 Version:        0.1.0
 Release:        1%{?dist}

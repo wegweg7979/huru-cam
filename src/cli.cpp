@@ -8,7 +8,11 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTextStream>
+#include <QRunnable>
+#include <QThreadPool>
 #include <QUrl>
+
+#include <utility>
 
 namespace {
 
@@ -102,8 +106,9 @@ ProbeResult probeUrl(const QString &url, const QString &transport, int timeoutSe
     // ffmpeg prefixes its complaint with the input it could not open, and probe
     // already prints the camera's name or URL. Keep the last line (the cause) and
     // drop that prefix so the message is one sentence, not the URL twice.
-    // Redaction is per LINE: the credentials regex is anchored, and the URL is
-    // never the first line of ffmpeg's message (a "[tcp @ ...]" line comes first).
+    // Redaction is per LINE, and redact() matches anywhere in the line: the
+    // URL is rarely the first thing on it (a "[tcp @ ...]" line comes first,
+    // and the cause line may embed the URL mid-sentence).
     QStringList errorLines;
     for (const QString &raw : QString::fromUtf8(process.readAllStandardError())
                                   .split(QLatin1Char('\n'))) {
@@ -140,6 +145,32 @@ ProbeResult probeUrl(const QString &url, const QString &transport, int timeoutSe
     return result;
 }
 
+// One probe on a pool thread. The pool gives the blocking QProcess waits a
+// proper Qt thread (event dispatcher and all); the task itself owns nothing
+// but its own result slot.
+class ProbeTask : public QRunnable {
+public:
+    ProbeTask(QVector<ProbeResult> *results, int row, Camera camera, int timeoutSeconds)
+        : m_results(results), m_row(row), m_camera(std::move(camera)),
+          m_timeoutSeconds(timeoutSeconds)
+    {
+    }
+
+    void run() override
+    {
+        if (!m_camera.configured())
+            (*m_results)[m_row].error = QObject::tr("no url configured");
+        else
+            (*m_results)[m_row] = probeUrl(m_camera.url, m_camera.transport, m_timeoutSeconds);
+    }
+
+private:
+    QVector<ProbeResult> *m_results;
+    int m_row;
+    Camera m_camera;
+    int m_timeoutSeconds;
+};
+
 QString describe(const ProbeResult &result)
 {
     return QStringLiteral("%1x%2 %3 %4 fps")
@@ -154,6 +185,10 @@ QString describe(const ProbeResult &result)
 int Cli::list(CameraStore &store, bool json)
 {
     const QVector<Camera> cameras = store.load();
+    if (!store.lastError().isEmpty()) {
+        QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
+        return 2;
+    }
 
     if (json) {
         QJsonArray array;
@@ -205,6 +240,10 @@ int Cli::probe(CameraStore &store, const QString &target, const QString &transpo
     const int row = url.toInt(&isIndex);
     if (isIndex) {
         const QVector<Camera> cameras = store.load();
+        if (!store.lastError().isEmpty()) {
+            QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
+            return 2;
+        }
         if (row < 0 || row >= cameras.size()) {
             QTextStream(stderr) << "error: no camera " << row << " (the config has "
                                 << cameras.size() << ")" << Qt::endl;
@@ -259,17 +298,31 @@ int Cli::probe(CameraStore &store, const QString &target, const QString &transpo
 int Cli::check(CameraStore &store, int timeoutSeconds, bool json)
 {
     const QVector<Camera> cameras = store.load();
+    if (!store.lastError().isEmpty()) {
+        QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
+        return 2;
+    }
     int failures = 0;
+
+    // Probe in parallel, a few at a time: sequentially, nine dead cameras at
+    // the default 8 s timeout took ~99 s for a `check` whose whole job is to
+    // answer quickly. Each worker owns its own QProcess and only writes its
+    // own result slot; output order stays the config order.
+    QVector<ProbeResult> results(cameras.size());
+    constexpr int kCheckParallelism = 4;
+    for (int first = 0; first < cameras.size(); first += kCheckParallelism) {
+        const int last = qMin(cameras.size(), first + kCheckParallelism);
+        for (int row = first; row < last; ++row)
+            QThreadPool::globalInstance()->start(
+                new ProbeTask(&results, row, cameras.at(row), timeoutSeconds));
+        QThreadPool::globalInstance()->waitForDone();
+    }
 
     QJsonArray rows;
     QTextStream out(stdout);
-    for (const Camera &camera : cameras) {
-        ProbeResult result;
-        if (!camera.configured()) {
-            result.error = QObject::tr("no url configured");
-        } else {
-            result = probeUrl(camera.url, camera.transport, timeoutSeconds);
-        }
+    for (int row = 0; row < cameras.size(); ++row) {
+        const Camera &camera = cameras.at(row);
+        const ProbeResult &result = results.at(row);
         if (!result.ok)
             ++failures;
 

@@ -53,12 +53,15 @@ transport = "tcp"
 
 Press **C** in the window to edit the same list — names, addresses, and the RTSP
 transport. The file can also be edited by hand while the app is closed; the window
-rewrites it when you save from the pane, so comments are not preserved.
+rewrites it when you save from the pane, so comments are not preserved. A config
+file that exists but cannot be read is reported in the footer (and by the CLI)
+rather than overwritten with empty slots.
 
 `transport` only affects `rtsp://` cameras. **tcp** is the default and the one that
 survives Wi-Fi; choose **udp** only if a camera refuses TCP. Cameras are
 downscaled to at most 1280×720 at 15 fps for the wall — a 4K camera is not decoded
-at full size just to be shown in a tile.
+at full size just to be shown in a tile, and a smaller camera is left at its
+native size rather than upscaled to fill the box.
 
 ## Keys
 
@@ -79,7 +82,9 @@ at full size just to be shown in a tile.
 
 A camera that is rebooting, unplugged, or on a Wi-Fi network that dropped is the
 normal case, not an exception. The tile shows the last ffmpeg error line (with any
-password redacted) and reconnects on its own: 2 s, 4 s, 8 s, 16 s, then every 30 s.
+password redacted) and reconnects on its own: roughly 2 s, 4 s, 8 s, 16 s, then
+every 30 s (±20% jitter, so cameras that dropped together don't retry in
+lockstep; the ladder only resets once a stream has stayed up for a few seconds).
 A stream that goes silent for 15 s without closing is treated the same way.
 
 ![both cameras with no address configured](docs/no-signal.png)
@@ -118,5 +123,9 @@ bin/test
 ```
 
 The tests cover the MJPEG frame splitter, RTSP argument construction (and the fact
-that a non-RTSP input must not get `-rtsp_transport`), URL password redaction,
-the camera file round-trip and its permissions, and the reconnect schedule.
+that a non-RTSP input must not get `-rtsp_transport`), URL password redaction
+anywhere it appears in a line of ffmpeg output, the camera file round-trip, its
+permissions and its unreadable-file guard, hand-edited TOML variants (BOM,
+literal strings, header comments), the reconnect schedule and its jitter bounds,
+live theme watching, stream reuse for unchanged cameras, and asynchronous stop
+against a test double that ignores SIGTERM.

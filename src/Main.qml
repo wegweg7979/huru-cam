@@ -38,6 +38,14 @@ ApplicationWindow {
     function setStatus(message, isError) {
         window.statusLine = message
         window.statusIsError = isError === true
+        // A success is news, not a fixture: clear it after a while so the
+        // footer goes back to showing the key hints instead of saying
+        // "saved a snapshot" for the rest of the session. Errors stick
+        // around until something else replaces them.
+        if (message.length > 0 && isError !== true)
+            statusTimer.restart()
+        else
+            statusTimer.stop()
     }
 
     function shortPath(path) {
@@ -58,6 +66,16 @@ ApplicationWindow {
         window.setStatus("", false)
     }
 
+    // After the camera list shrinks (a camera deleted in the pane), a solo or
+    // focus index past the end would hide every tile (visible: soloIndex < 0
+    // || soloIndex === index) and leave a blank wall. Clamp both back.
+    function clampSelection() {
+        if (window.soloIndex >= cameras.count)
+            window.soloIndex = -1
+        if (window.focusIndex >= cameras.count)
+            window.focusIndex = -1
+    }
+
     function toggleSolo(index) {
         if (window.soloIndex === index)
             window.showWall()
@@ -68,7 +86,11 @@ ApplicationWindow {
     function snapshot() {
         const paths = cameras.snapshotAll()
         if (!paths || paths.length === 0) {
-            window.setStatus(qsTr("No live picture to save yet"), true)
+            // "Had a picture but could not write it" is a different problem
+            // from "nothing live to save" -- say which one actually happened.
+            window.setStatus(cameras.snapshotError.length > 0
+                                 ? cameras.snapshotError
+                                 : qsTr("No live picture to save yet"), true)
             return
         }
         const directory = paths[0].substring(0, paths[0].lastIndexOf("/"))
@@ -80,6 +102,7 @@ ApplicationWindow {
 
     function applyCameras(rows) {
         const saved = cameras.apply(rows)
+        window.clampSelection()
         window.setStatus(saved ? qsTr("Cameras saved — reconnecting")
                                : qsTr("Cameras applied for this session only"), !saved)
     }
@@ -94,6 +117,23 @@ ApplicationWindow {
         repeat: true
         running: window.visible
         onTriggered: window.clockText = Qt.formatTime(new Date(), "HH:mm:ss")
+    }
+
+    Timer {
+        id: statusTimer
+        interval: 8000
+        repeat: false
+        onTriggered: {
+            window.statusLine = ""
+            window.statusIsError = false
+        }
+    }
+
+    // An unreadable config file is known before the window exists (the hub
+    // could not emit anything then), so surface it as the opening status.
+    Component.onCompleted: {
+        if (cameras.configError.length > 0)
+            window.setStatus(cameras.configError, true)
     }
 
     ColumnLayout {
@@ -245,6 +285,7 @@ ApplicationWindow {
                         stream: cameras.stream(index)
                         current: window.focusIndex === index
                         soloed: window.soloIndex === index
+                        fullscreen: window.fullscreen
                         // Layouts skip invisible items, so the soloed tile simply
                         // takes the whole wall.
                         visible: window.soloIndex < 0 || window.soloIndex === index
@@ -389,7 +430,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Q"
         autoRepeat: false
-        enabled: !window.camerasOpen
+        enabled: !window.helpOpen && !window.camerasOpen
         onActivated: Qt.quit()
     }
 
@@ -405,6 +446,10 @@ ApplicationWindow {
 
         function onFailed(message) {
             window.setStatus(message, true)
+        }
+
+        function onCountChanged() {
+            window.clampSelection()
         }
     }
 

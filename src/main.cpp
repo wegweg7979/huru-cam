@@ -10,12 +10,16 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QQmlApplicationEngine>
+#include <QPointer>
 #include <QQmlContext>
+#include <QSettings>
 #include <QTextStream>
 #include <QTimer>
+#include <QWindow>
 
 #include <csignal>
 #include <memory>
+#include <unistd.h>
 
 #include "camerahub.h"
 #include "camerastore.h"
@@ -26,7 +30,12 @@
 
 namespace {
 
-const char kVersion[] = "0.1.0";
+// The version comes from CMake's project(VERSION ...) -- one place to bump,
+// instead of a literal here drifting from the RPM's Version: line. The
+// fallback only serves an ad-hoc compile of this file outside CMake.
+#ifndef HURUCAM_VERSION
+#define HURUCAM_VERSION "0.1.0"
+#endif
 
 // The class is chosen from argv BEFORE anything is constructed: a
 // QGuiApplication with no display aborts inside its own constructor, and a
@@ -57,9 +66,22 @@ void printUsage(QTextStream &out)
         << "Config: " << CameraStore::defaultPath() << "\n";
 }
 
+// GUI path: hand the quit to the event loop instead of calling quit() from
+// inside a signal handler (which is not async-signal-safe territory).
 void requestQuit(int)
 {
-    QCoreApplication::quit();
+    if (QCoreApplication *app = QCoreApplication::instance())
+        QMetaObject::invokeMethod(app, "quit", Qt::QueuedConnection);
+}
+
+// CLI path: there is no event loop to quit (runCli blocks in waitForFinished
+// inside ffprobe), so a TERM/INT here must end the process now -- the old
+// handler called quit() into the void and `check` ran to completion no
+// matter how firmly it was signalled. _exit is async-signal-safe; the
+// convention is 128+signum.
+void requestExit(int signalNumber)
+{
+    _exit(signalNumber == SIGINT ? 130 : 143);
 }
 
 struct Options {
@@ -130,7 +152,7 @@ int runCli(const QStringList &arguments)
     const QStringList rest = arguments.mid(1);
 
     if (command == QLatin1String("--version") || command == QLatin1String("-v")) {
-        out << "huru-cam " << kVersion << Qt::endl;
+        out << "huru-cam " << HURUCAM_VERSION << Qt::endl;
         return 0;
     }
     if (command == QLatin1String("--help") || command == QLatin1String("-h")
@@ -185,6 +207,10 @@ int runGui(int argc, char *argv[])
     app.setOrganizationName(QStringLiteral("hurunagus"));
     app.setDesktopFileName(QStringLiteral("huru-cam"));
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("huru-cam")));
+    // Registered only now that an application instance exists for the queued
+    // quit to target; before this, the default disposition (die) is fine.
+    std::signal(SIGTERM, requestQuit);
+    std::signal(SIGINT, requestQuit);
 
     Theme theme;
     CameraHub cameras{CameraStore()};
@@ -198,11 +224,40 @@ int runGui(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("configPath"),
                                              cameras.configPath());
     engine.rootContext()->setContextProperty(QStringLiteral("appVersion"),
-                                             QString::fromLatin1(kVersion));
+                                             QStringLiteral(HURUCAM_VERSION));
 
     engine.loadFromModule("HuruCam", "Main");
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    // Window geometry survives between launches. QWindow has no
+    // saveGeometry()/restoreGeometry() (those are QWidget's), so the size and
+    // position are stored as plain values. On Wayland the compositor decides
+    // placement and may ignore the position; the size is honoured.
+    // QSettings is shared, because it is a QObject and cannot be captured by
+    // value, and aboutToQuit can in principle be delivered while this stack
+    // frame is already unwinding past `engine`/`settings`.
+    auto settings = std::make_shared<QSettings>();
+    if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().first())) {
+        const int width = settings->value(QStringLiteral("windowWidth"), 0).toInt();
+        const int height = settings->value(QStringLiteral("windowHeight"), 0).toInt();
+        if (width > 0 && height > 0)
+            window->resize(width, height);
+        if (settings->contains(QStringLiteral("windowX"))) {
+            const int x = settings->value(QStringLiteral("windowX")).toInt();
+            const int y = settings->value(QStringLiteral("windowY")).toInt();
+            window->setPosition(x, y);
+        }
+        QObject::connect(&app, &QGuiApplication::aboutToQuit, &app,
+                         [guard = QPointer<QWindow>(window), settings] {
+                             if (!guard || guard->visibility() == QWindow::Minimized)
+                                 return;
+                             settings->setValue(QStringLiteral("windowWidth"), guard->width());
+                             settings->setValue(QStringLiteral("windowHeight"), guard->height());
+                             settings->setValue(QStringLiteral("windowX"), guard->x());
+                             settings->setValue(QStringLiteral("windowY"), guard->y());
+                         });
+    }
     return app.exec();
 }
 
@@ -214,15 +269,15 @@ int main(int argc, char *argv[])
         QCoreApplication app(argc, argv);
         QCoreApplication::setApplicationName(QStringLiteral("huru-cam"));
         QCoreApplication::setOrganizationName(QStringLiteral("hurunagus"));
-        std::signal(SIGTERM, requestQuit);
-        std::signal(SIGINT, requestQuit);
+        std::signal(SIGTERM, requestExit);
+        std::signal(SIGINT, requestExit);
         QStringList arguments;
         for (int i = 1; i < argc; ++i)
             arguments.append(QString::fromLocal8Bit(argv[i]));
         return runCli(arguments);
     }
 
-    std::signal(SIGTERM, requestQuit);
-    std::signal(SIGINT, requestQuit);
+    // Signal handlers are registered inside runGui/runCli, once the
+    // application object each of them needs exists.
     return runGui(argc, argv);
 }

@@ -6,6 +6,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QImage>
+#include <QRandomGenerator>
 
 namespace {
 
@@ -18,6 +19,12 @@ constexpr int kMaxRetryMs = 30000;
 constexpr int kStaleMs = 15000;
 constexpr int kStatsMs = 500;
 constexpr int kFpsWindowMs = 2000;
+// A stream must stay live this long before the retry ladder resets.
+constexpr qint64 kStableLiveMs = 5000;
+// Grace after SIGTERM before SIGKILL, then the SIGKILL repeat interval while
+// a child ignores everything.
+constexpr int kTerminateGraceMs = 400;
+constexpr int kKillRetryMs = 1000;
 
 }  // namespace
 
@@ -26,6 +33,21 @@ CameraStream::CameraStream(QObject *parent)
 {
     m_retryTimer.setSingleShot(true);
     connect(&m_retryTimer, &QTimer::timeout, this, &CameraStream::spawn);
+
+    m_killTimer.setSingleShot(true);
+    connect(&m_killTimer, &QTimer::timeout, this, [this] {
+        if (m_process.state() == QProcess::NotRunning) {
+            m_stopping = false;
+            m_killSent = false;
+            return;
+        }
+        // Still here after the grace period (or after a previous SIGKILL):
+        // insist, and keep insisting once a second until the exit arrives.
+        // onFinished stops this timer and decides what happens next.
+        m_process.kill();
+        m_killSent = true;
+        m_killTimer.start(kKillRetryMs);
+    });
 
     m_staleTimer.setSingleShot(true);
     m_staleTimer.setInterval(kStaleMs);
@@ -38,21 +60,42 @@ CameraStream::CameraStream(QObject *parent)
         m_stderrLine = m_state == State::Live ? tr("stream went quiet")
                                               : tr("no answer from the camera");
         m_killing = true;
+        m_pendingStart = false;
+        m_stopping = true;
+        m_killSent = true;
         m_process.kill();
+        m_killTimer.start(kKillRetryMs);
         scheduleRetry(m_stderrLine);
     });
 
     m_statsTimer.setInterval(kStatsMs);
     connect(&m_statsTimer, &QTimer::timeout, this, [this] {
-        if (!m_frameTimes.isEmpty())
+        // Prune as well as emit: without this a stream that goes quiet keeps
+        // showing its last fps (and resolution) until the stale watchdog
+        // fires, looking live while it is frozen.
+        const bool hadFrames = !m_frameTimes.isEmpty();
+        pruneFrameTimes(m_clock.isValid() ? m_clock.elapsed() : 0);
+        if (hadFrames)
             emit statsChanged();
     });
 
     connect(&m_process, &QProcess::readyReadStandardOutput, this, [this] {
         const QByteArray chunk = m_process.readAllStandardOutput();
+        // Draining above is enough for a child already being taken down:
+        // its remaining frames belong to the old incarnation.
+        if (m_killing)
+            return;
         const QVector<QByteArray> frames = m_parser.feed(chunk);
-        for (const QByteArray &jpeg : frames) {
-            const QImage image = QImage::fromData(jpeg, "JPG");
+        // Decode only the newest frame in the batch. After any stall the pipe
+        // holds a backlog of stale frames; decoding and painting every one of
+        // them is pure waste and grows the display latency instead of
+        // draining it. The skipped ones still count toward fps.
+        for (int i = 0; i < frames.size(); ++i) {
+            if (i + 1 < frames.size()) {
+                recordFrameTime(m_clock.isValid() ? m_clock.elapsed() : 0);
+                continue;
+            }
+            const QImage image = QImage::fromData(frames.at(i), "JPG");
             if (!image.isNull())
                 onFrame(image);
         }
@@ -62,7 +105,10 @@ CameraStream::CameraStream(QObject *parent)
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart)
             return;
-        m_process.kill();
+        m_killTimer.stop();
+        m_pendingStart = false;
+        m_stopping = false;
+        m_killSent = false;
         m_killing = false;
         scheduleRetry(tr("ffmpeg could not be started — is it installed?"));
     });
@@ -71,9 +117,16 @@ CameraStream::CameraStream(QObject *parent)
 CameraStream::~CameraStream()
 {
     m_wantRunning = false;
+    m_pendingStart = false;
     cancelRetry();
     m_staleTimer.stop();
+    m_statsTimer.stop();
+    // The kill timer must not fire into a half-destroyed object. Destruction
+    // is the one place a synchronous wait remains: there is no event loop
+    // left to deliver the asynchronous exit to.
+    m_killTimer.stop();
     if (m_process.state() != QProcess::NotRunning) {
+        m_killing = true;
         m_process.terminate();
         if (!m_process.waitForFinished(400)) {
             m_process.kill();
@@ -124,16 +177,17 @@ void CameraStream::start()
     m_attempt = 0;
     cancelRetry();
     if (m_process.state() != QProcess::NotRunning) {
-        // start() would be silently ignored while the old child is running, so
-        // stop it here and let onFinished swallow the exit.
-        m_killing = true;
-        m_process.terminate();
-        if (!m_process.waitForFinished(400)) {
-            m_process.kill();
-            m_process.waitForFinished(1000);
-        }
-        m_killing = false;
+        // The old child is still running (restart, or a camera that changed
+        // under a live stream). QProcess::start would silently do nothing
+        // here, so ask for the exit and let onFinished spawn the replacement
+        // -- without blocking the GUI thread on waitForFinished.
+        clearFrame();
+        setState(State::Connecting);
+        setDetail(tr("connecting…"));
+        terminateProcess(true);
+        return;
     }
+    m_pendingStart = false;
     if (!StreamArgs::usable(m_camera.url)) {
         m_state = State::Idle;
         setDetail(tr("no stream URL — press C to add one"));
@@ -150,24 +204,49 @@ void CameraStream::stop()
     m_staleTimer.stop();
     m_statsTimer.stop();
     if (m_process.state() == QProcess::NotRunning) {
+        m_pendingStart = false;
+        m_stopping = false;
+        m_killSent = false;
+        m_killTimer.stop();
         if (m_state != State::Idle)
             setState(State::Stopped);
         return;
     }
-    m_killing = true;
-    m_process.terminate();
-    if (!m_process.waitForFinished(400)) {
-        m_process.kill();
-        m_process.waitForFinished(1000);
-    }
-    m_killing = false;
+    // Asynchronous: say so now, drop the picture now, and let onFinished
+    // swallow the exit whenever it arrives (the kill timer escalates in the
+    // meantime). Frames the dying child still emits are ignored (onFrame
+    // refuses while m_killing).
+    clearFrame();
     setState(State::Stopped);
+    terminateProcess(false);
+}
+
+void CameraStream::terminateProcess(bool startAfter)
+{
+    m_pendingStart = startAfter;
+    if (m_process.state() == QProcess::NotRunning) {
+        m_stopping = false;
+        m_killSent = false;
+        if (startAfter && m_wantRunning)
+            spawn();
+        return;
+    }
+    m_killing = true;
+    if (!m_stopping) {
+        m_stopping = true;
+        m_killSent = false;
+        m_process.terminate();
+        m_killTimer.start(kTerminateGraceMs);
+    } else if (!m_killTimer.isActive()) {
+        // An earlier escalation already ran its course but the child is
+        // somehow still here; resume pressing it.
+        m_killTimer.start(m_killSent ? kKillRetryMs : kTerminateGraceMs);
+    }
 }
 
 void CameraStream::restart()
 {
-    m_lastFrame = QImage();
-    emit frameReady(m_lastFrame);
+    clearFrame();
     start();
 }
 
@@ -175,6 +254,17 @@ void CameraStream::spawn()
 {
     if (!m_wantRunning)
         return;
+    if (m_process.state() != QProcess::NotRunning) {
+        // A previous child is still exiting (retry timer fired while a
+        // SIGKILL is in flight). Starting now would be a silent no-op and
+        // strand the stream in "connecting" with no process; defer to its
+        // finished signal instead.
+        clearFrame();
+        setState(State::Connecting);
+        setDetail(tr("connecting…"));
+        terminateProcess(true);
+        return;
+    }
     if (!StreamArgs::usable(m_camera.url)) {
         m_state = State::Idle;
         setDetail(tr("no stream URL — press C to add one"));
@@ -184,9 +274,11 @@ void CameraStream::spawn()
 
     m_parser.reset();
     m_stderrLine.clear();
+    m_stderrBuffer.clear();
     m_frameTimes.clear();
     m_fps = 0.0;
-    m_lastFrame = QImage();
+    m_liveSinceMs = -1;
+    clearFrame();
     m_clock.start();
     setState(State::Connecting);
     setDetail(tr("connecting…"));
@@ -203,12 +295,26 @@ void CameraStream::onFinished(int exitCode, QProcess::ExitStatus status)
 {
     Q_UNUSED(exitCode)
     Q_UNUSED(status)
+    // A final unterminated stderr line is still the best explanation of the
+    // exit; process it before deciding what the exit means.
+    flushStderrBuffer();
+    m_killTimer.stop();
     m_staleTimer.stop();
     m_statsTimer.stop();
+
+    const bool startAfter = m_pendingStart;
+    m_pendingStart = false;
+    m_stopping = false;
+    m_killSent = false;
+
     if (m_killing) {
-        // Either stop(), start() or the stale watchdog asked for this; each of
-        // those decides what happens next, so the exit itself means nothing.
+        // Either stop(), start(), a spawn() that found the old child still
+        // exiting, or the stale watchdog asked for this. A pending start
+        // (restart, reconfigure) spawns the replacement now; anything else
+        // was already decided by whoever asked (stopped, or retry scheduled).
         m_killing = false;
+        if (startAfter && m_wantRunning)
+            spawn();
         return;
     }
     if (!m_wantRunning) {
@@ -227,35 +333,68 @@ void CameraStream::onStandardError()
     const QByteArray chunk = m_process.readAllStandardError();
     if (chunk.isEmpty())
         return;
-    const QString text = QString::fromUtf8(chunk);
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    for (int i = 0; i < lines.size(); ++i) {
-        QString line = lines.at(i).trimmed();
-        if (line.isEmpty())
-            continue;
-        // The muxer's "nothing was written" line is a consequence of a failed
-        // input, never the cause; keeping it would hide "Connection refused".
-        if (line.contains(QLatin1String("Nothing was written into output file")))
-            continue;
-        // ffmpeg writes "Opening '…' for reading" style lines that carry the
-        // URL's credentials. Nothing from this process reaches the window before
-        // the password is gone.
-        line = StreamArgs::redact(line);
-        // Drop the wrapper ffmpeg puts around the real cause.
-        for (const QString &prefix : {QStringLiteral("Error opening input files: "),
-                                      QStringLiteral("Error opening input file "),
-                                      QStringLiteral("Error opening input: "),
-                                      QStringLiteral("Error opening output file: "),
-                                      QStringLiteral("Error opening output files: ")}) {
-            if (line.startsWith(prefix)) {
-                line.remove(0, prefix.size());
-                break;
-            }
-        }
-        if (line.size() > 180)
-            line = line.left(177) + QStringLiteral("…");
-        m_stderrLine = line;
+
+    // Buffer until a newline arrives: readyRead chunk boundaries are
+    // arbitrary, and committing a partial line as "the error" made the tile
+    // flicker through fragments. Everything but the last segment is a whole
+    // line; the rest stays buffered (flushStderrBuffer takes it at exit).
+    m_stderrBuffer += QString::fromUtf8(chunk);
+    const QStringList lines = m_stderrBuffer.split(QLatin1Char('\n'));
+    m_stderrBuffer = lines.last();
+    for (int i = 0; i + 1 < lines.size(); ++i)
+        processStderrLine(lines.at(i));
+}
+
+void CameraStream::flushStderrBuffer()
+{
+    if (m_stderrBuffer.trimmed().isEmpty()) {
+        m_stderrBuffer.clear();
+        return;
     }
+    const QString line = m_stderrBuffer;
+    m_stderrBuffer.clear();
+    processStderrLine(line);
+}
+
+void CameraStream::processStderrLine(const QString &rawLine)
+{
+    QString line = rawLine.trimmed();
+    if (line.isEmpty())
+        return;
+    // A stopping/stopped stream's dying words are not status. (The chunk has
+    // still been drained by the caller, so the pipe cannot fill.)
+    if (!m_wantRunning)
+        return;
+    // The muxer's "nothing was written" line is a consequence of a failed
+    // input, never the cause; keeping it would hide "Connection refused".
+    if (line.contains(QLatin1String("Nothing was written into output file")))
+        return;
+    // ffmpeg writes "Opening '…' for reading" style lines that carry the
+    // URL's credentials. Nothing from this process reaches the window before
+    // the password is gone.
+    line = StreamArgs::redact(line);
+    // ffmpeg prefixes most lines with a context tag ("[in#0 @ 0x...] ",
+    // "[tcp @ 0x...] "): drop it, both for readability and so the wrapper
+    // stripping below can see the actual start of the message.
+    if (line.startsWith(QLatin1Char('['))) {
+        const int contextEnd = line.indexOf(QStringLiteral("] "));
+        if (contextEnd > 0)
+            line.remove(0, contextEnd + 2);
+    }
+    // Drop the wrapper ffmpeg puts around the real cause.
+    for (const QString &prefix : {QStringLiteral("Error opening input files: "),
+                                  QStringLiteral("Error opening input file "),
+                                  QStringLiteral("Error opening input: "),
+                                  QStringLiteral("Error opening output file: "),
+                                  QStringLiteral("Error opening output files: ")}) {
+        if (line.startsWith(prefix)) {
+            line.remove(0, prefix.size());
+            break;
+        }
+    }
+    if (line.size() > 180)
+        line = line.left(177) + QStringLiteral("…");
+    m_stderrLine = line;
     // Warnings while the picture is fine are not status: showing them would make
     // a working camera look broken. They only become the detail text when the
     // stream is not live.
@@ -265,34 +404,52 @@ void CameraStream::onStandardError()
 
 void CameraStream::onFrame(const QImage &frame)
 {
+    // Frames from a child we are stopping (restart/reconfigure/stop) belong
+    // to the old incarnation; letting one through would resurrect a stopped
+    // stream as live for the grace period.
+    if (!m_wantRunning || m_killing)
+        return;
+
     m_lastFrame = frame;
     m_retryDelayMs = 0;
-    if (m_attempt != 0) {
+
+    const qint64 now = m_clock.isValid() ? m_clock.elapsed() : 0;
+    if (m_liveSinceMs < 0)
+        m_liveSinceMs = now;
+    // Only a *sustained* stream earns a fresh ladder. Resetting on the first
+    // frame let a camera that yields one frame and dies loop at 2 s forever.
+    if (now - m_liveSinceMs >= kStableLiveMs)
         m_attempt = 0;
-    }
+
     if (m_state != State::Live) {
         setState(State::Live);
         setDetail(QString());
     }
     m_staleTimer.start();
 
-    const qint64 now = m_clock.isValid() ? m_clock.elapsed() : 0;
-    m_frameTimes.append(now);
-    while (!m_frameTimes.isEmpty() && now - m_frameTimes.first() > kFpsWindowMs)
-        m_frameTimes.removeFirst();
-    if (m_frameTimes.size() >= 2) {
-        const qint64 span = m_frameTimes.last() - m_frameTimes.first();
-        if (span > 0)
-            m_fps = (m_frameTimes.size() - 1) * 1000.0 / double(span);
-    }
-
+    recordFrameTime(now);
     emit frameReady(frame);
 }
 
-int CameraStream::retryDelayMs(int attempt)
+void CameraStream::recordFrameTime(qint64 nowMs)
+{
+    m_frameTimes.append(nowMs);
+    pruneFrameTimes(nowMs);
+}
+
+int CameraStream::retryDelayMs(int attempt, double jitterFraction)
 {
     const int step = qBound(1, attempt, 5) - 1;
-    return qMin(kMaxRetryMs, kFirstRetryMs << step);
+    const int base = qMin(kMaxRetryMs, kFirstRetryMs << step);
+    const double fraction = jitterFraction < 0.0
+        ? QRandomGenerator::global()->generateDouble()
+        : qBound(0.0, jitterFraction, 1.0);
+    // ±20% around the nominal step, still capped at the 30 s ceiling. The
+    // jitter exists because a power cut drops every camera at once; without
+    // it they would all retry in lockstep every 30 s, forever, in a neat
+    // little thundering herd.
+    const int jittered = int(qRound(base * (0.8 + 0.4 * fraction)));
+    return qMin(kMaxRetryMs, jittered);
 }
 
 void CameraStream::scheduleRetry(const QString &why)
@@ -302,19 +459,43 @@ void CameraStream::scheduleRetry(const QString &why)
 
     m_staleTimer.stop();
     m_statsTimer.stop();
-    m_lastFrame = QImage();
+    clearFrame();
     m_fps = 0.0;
     emit statsChanged();
 
     ++m_attempt;
     m_retryDelayMs = retryDelayMs(m_attempt);
+    m_liveSinceMs = -1;
 
     setState(State::Retrying);
+    const int retrySeconds = qMax(1, int(qRound(m_retryDelayMs / 1000.0)));
     const QString line = why.trimmed().isEmpty()
-        ? tr("no signal — retrying in %1 s").arg(m_retryDelayMs / 1000)
-        : tr("%1 — retrying in %2 s").arg(why).arg(m_retryDelayMs / 1000);
+        ? tr("no signal — retrying in %1 s").arg(retrySeconds)
+        : tr("%1 — retrying in %2 s").arg(why).arg(retrySeconds);
     setDetail(line);
     m_retryTimer.start(m_retryDelayMs);
+}
+
+void CameraStream::clearFrame()
+{
+    if (m_lastFrame.isNull())
+        return;
+    m_lastFrame = QImage();
+    // The view paints whatever it was last handed; clearing only our own copy
+    // would leave the frozen picture on screen under the "no signal" text.
+    emit frameReady(m_lastFrame);
+}
+
+void CameraStream::pruneFrameTimes(qint64 nowMs)
+{
+    while (!m_frameTimes.isEmpty() && nowMs - m_frameTimes.first() > kFpsWindowMs)
+        m_frameTimes.removeFirst();
+    m_fps = 0.0;
+    if (m_frameTimes.size() >= 2) {
+        const qint64 span = m_frameTimes.last() - m_frameTimes.first();
+        if (span > 0)
+            m_fps = (m_frameTimes.size() - 1) * 1000.0 / double(span);
+    }
 }
 
 void CameraStream::setState(State state)
