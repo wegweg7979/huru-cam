@@ -125,6 +125,16 @@ CameraStream::~CameraStream()
     // is the one place a synchronous wait remains: there is no event loop
     // left to deliver the asynchronous exit to.
     m_killTimer.stop();
+    // Disconnect before the wait below: QProcess::waitForFinished() emits
+    // finished(), so without this onFinished() re-enters while the object is
+    // being torn down -- the "quits fine unless something is playing" crash of
+    // this app family. The flags above already make every handler bail; this is
+    // what makes them unreachable in the first place.
+    m_process.disconnect(this);
+    m_killTimer.disconnect(this);
+    m_retryTimer.disconnect(this);
+    m_staleTimer.disconnect(this);
+    m_statsTimer.disconnect(this);
     if (m_process.state() != QProcess::NotRunning) {
         m_killing = true;
         m_process.terminate();
