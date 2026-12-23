@@ -4,18 +4,59 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest>
+
+#include <cstdio>
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
 
 #include "camerahub.h"
 #include "camerastore.h"
 #include "camerastream.h"
+#include "cli.h"
 #include "mjpegparser.h"
 #include "streamargs.h"
 #include "theme.h"
 
 namespace {
+
+// The CLI writes through QTextStream(stdout), so a test captures the C stdout
+// rather than a stream it does not own: freopen the path, run, then restore the
+// saved descriptor. The terminal itself is untouched.
+class StdoutCapture
+{
+public:
+    explicit StdoutCapture(const QString &path) : m_path(path)
+    {
+        std::fflush(stdout);
+        m_saved = ::dup(STDOUT_FILENO);
+        std::freopen(m_path.toLocal8Bit().constData(), "w", stdout);
+    }
+
+    QString read()
+    {
+        std::fflush(stdout);
+        if (m_saved >= 0) {
+            ::dup2(m_saved, STDOUT_FILENO);
+            ::close(m_saved);
+            m_saved = -1;
+        }
+        QFile file(m_path);
+        if (!file.open(QIODevice::ReadOnly))
+            return QString();
+        return QString::fromUtf8(file.readAll());
+    }
+
+private:
+    QString m_path;
+    int m_saved = -1;
+};
 
 bool writeTextFile(const QString &path, const QByteArray &contents)
 {
@@ -487,6 +528,89 @@ private slots:
         // Nothing has decoded a frame, so there is nothing honest to save.
         QVERIFY(hub.snapshotAll().isEmpty());
         QVERIFY(hub.snapshotCamera(0).isEmpty());
+    }
+
+    // --- the CLI faces (huru-cam list / check): what scripts and cron use ------
+
+    void cliListShowsTheCamerasWithoutPasswords()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CameraStore store(dir.filePath("cameras.toml"));
+        QVector<Camera> cameras = store.load();  // seeds two empty slots
+        cameras[0].name = QStringLiteral("Gate");
+        cameras[0].url = QStringLiteral("rtsp://admin:hunter2@cam/stream1");
+        QVERIFY(store.save(cameras));
+
+        StdoutCapture text(dir.filePath("list.txt"));
+        QCOMPARE(Cli::list(store, false), 0);
+        const QString listing = text.read();
+        QVERIFY(listing.contains(QStringLiteral("Gate")));
+        QVERIFY(listing.contains(QStringLiteral("(no url)")));
+        // The window is not the only place a password must not surface.
+        QVERIFY(!listing.contains(QStringLiteral("hunter2")));
+
+        StdoutCapture json(dir.filePath("list.json"));
+        QCOMPARE(Cli::list(store, true), 0);
+        const QString jsonText = json.read();
+        QVERIFY(!jsonText.contains(QStringLiteral("hunter2")));
+        const QJsonArray rows = QJsonDocument::fromJson(jsonText.toUtf8())
+                                    .object()
+                                    .value(QStringLiteral("cameras"))
+                                    .toArray();
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows.at(0).toObject().value(QStringLiteral("configured")).toBool(), true);
+        QCOMPARE(rows.at(1).toObject().value(QStringLiteral("configured")).toBool(), false);
+    }
+
+    void cliCheckIgnoresSlotsWithoutAnAddress()
+    {
+        // The default config is two empty slots, and `check`'s exit code is the
+        // whole contract a script waits on: counting an unused slot as a failure
+        // made it exit 1 forever, on a fresh install.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CameraStore store(dir.filePath("cameras.toml"));
+        QCOMPARE(store.load().size(), 2);
+
+        StdoutCapture text(dir.filePath("check.txt"));
+        QCOMPARE(Cli::check(store, 2, false), 0);
+        const QString listing = text.read();
+        QVERIFY(listing.contains(QStringLiteral("unused")));
+        QVERIFY(!listing.contains(QStringLiteral("fail")));
+
+        StdoutCapture json(dir.filePath("check.json"));
+        QCOMPARE(Cli::check(store, 2, true), 0);
+        const QJsonArray rows = QJsonDocument::fromJson(json.read().toUtf8()).array();
+        QCOMPARE(rows.size(), 2);
+        for (const QJsonValue &row : rows) {
+            QCOMPARE(row.toObject().value(QStringLiteral("status")).toString(),
+                     QStringLiteral("unused"));
+            QCOMPARE(row.toObject().value(QStringLiteral("configured")).toBool(), false);
+            QVERIFY(!row.toObject().contains(QStringLiteral("error")));
+        }
+    }
+
+    void cliCheckFailsForAnUnreachableCamera()
+    {
+        if (QStandardPaths::findExecutable(QStringLiteral("ffprobe")).isEmpty())
+            QSKIP("ffprobe is not installed; the probe path cannot be exercised");
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CameraStore store(dir.filePath("cameras.toml"));
+        QVector<Camera> cameras;
+        Camera camera;
+        camera.name = QStringLiteral("Nowhere");
+        // Port 9 (discard) is closed here, so the failure is immediate and the
+        // test needs no camera and no network.
+        camera.url = QStringLiteral("rtsp://127.0.0.1:9/none");
+        cameras.append(camera);
+        QVERIFY(store.save(cameras));
+
+        StdoutCapture text(dir.filePath("check.txt"));
+        QCOMPARE(Cli::check(store, 2, false), 1);
+        QVERIFY(text.read().contains(QStringLiteral("fail")));
     }
 };
 

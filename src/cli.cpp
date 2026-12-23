@@ -323,26 +323,38 @@ int Cli::check(CameraStore &store, int timeoutSeconds, bool json)
     for (int row = 0; row < cameras.size(); ++row) {
         const Camera &camera = cameras.at(row);
         const ProbeResult &result = results.at(row);
-        if (!result.ok)
+        // A slot with no address is not an unreachable camera. The default
+        // config seeds two empty slots, so counting them as failures made
+        // `check` exit 1 forever -- and its exit code is the whole contract a
+        // script waits on.
+        const bool configured = camera.configured();
+        if (configured && !result.ok)
             ++failures;
 
         if (json) {
             QJsonObject entry;
             entry.insert(QStringLiteral("name"), camera.name);
             entry.insert(QStringLiteral("url"), StreamArgs::redact(camera.url));
-            entry.insert(QStringLiteral("ok"), result.ok);
-            if (result.ok) {
+            entry.insert(QStringLiteral("configured"), configured);
+            entry.insert(QStringLiteral("ok"), configured && result.ok);
+            entry.insert(QStringLiteral("status"),
+                         !configured ? QStringLiteral("unused")
+                                     : (result.ok ? QStringLiteral("ok")
+                                                  : QStringLiteral("unreachable")));
+            if (configured && result.ok) {
                 entry.insert(QStringLiteral("codec"), result.codec);
                 entry.insert(QStringLiteral("width"), result.width);
                 entry.insert(QStringLiteral("height"), result.height);
                 entry.insert(QStringLiteral("fps"), result.fps);
-            } else {
+            } else if (configured) {
                 entry.insert(QStringLiteral("error"), result.error);
             }
             rows.append(entry);
         } else {
             out << camera.name.leftJustified(16) << "  ";
-            if (result.ok)
+            if (!configured)
+                out << "unused  (no url)";
+            else if (result.ok)
                 out << "ok    " << describe(result);
             else
                 out << "fail  " << result.error;
