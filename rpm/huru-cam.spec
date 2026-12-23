@@ -38,9 +38,13 @@ BuildRequires:  qt6-qtdeclarative-devel
 
 # Run, not linked: ffmpeg is the decoder (CameraStream starts one child per
 # camera), and ffprobe from the same package is what `huru-cam probe/check` uses.
-# Full ffmpeg, not ffmpeg-free: the cameras are H.264, which ffmpeg-free cannot
-# decode. The image already carries ffmpeg 9 from negativo17. The Wayland platform
-# plugin is not optional on a Hyprland-only image.
+# `ffmpeg` is the honest requirement as well as the right one: stock Fedora's
+# ffmpeg-free satisfies it, and that build does decode H.264 (measured: 20 MJPEG
+# frames out of a real H.264 file, exit 0), but it has no HEVC decoder at all --
+# so an H.265 camera needs the full ffmpeg from RPM Fusion, and the tile now says
+# exactly that instead of echoing ffmpeg's "no decoder found for: hevc". The image
+# carries ffmpeg 9 from negativo17. The Wayland platform plugin is not optional
+# on a Hyprland-only image.
 Requires:       ffmpeg
 Requires:       qt6-qtbase
 Requires:       qt6-qtdeclarative

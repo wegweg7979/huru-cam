@@ -74,9 +74,8 @@ ProbeResult probeWithFfmpeg(const QString &url, int timeoutSeconds)
         return result;
     }
 
-    QStringList lines = errorText.trimmed().split(QLatin1Char('\n'));
-    result.error = lines.isEmpty() ? QObject::tr("the test input did not decode")
-                                   : lines.last().trimmed();
+    const QString picked = StreamArgs::pickFailureLine(errorText.split(QLatin1Char('\n')));
+    result.error = picked.isEmpty() ? QObject::tr("the test input did not decode") : picked;
     return result;
 }
 
@@ -117,7 +116,7 @@ ProbeResult probeUrl(const QString &url, const QString &transport, int timeoutSe
         if (!line.isEmpty())
             errorLines.append(StreamArgs::redact(line));
     }
-    QString errorText = errorLines.isEmpty() ? QString() : errorLines.last();
+    QString errorText = StreamArgs::pickFailureLine(errorLines);
     const QString shown = StreamArgs::redact(url);
     if (errorText.startsWith(shown)) {
         errorText.remove(0, shown.size());
@@ -142,7 +141,8 @@ ProbeResult probeUrl(const QString &url, const QString &transport, int timeoutSe
     }
 
     if (!result.ok && result.error.isEmpty())
-        result.error = errorText.isEmpty() ? QObject::tr("no video stream found") : errorText;
+        result.error = errorText.isEmpty() ? QObject::tr("no video stream found")
+                                           : StreamArgs::explainFailure(errorText);
     return result;
 }
 

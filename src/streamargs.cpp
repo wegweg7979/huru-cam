@@ -161,3 +161,50 @@ QString StreamArgs::redact(const QString &url)
     redacted.append(url.mid(last));
     return redacted;
 }
+
+QString StreamArgs::explainFailure(const QString &line)
+{
+    // Captured from Fedora 45's ffmpeg-free (9.0.3) decoding an HEVC file:
+    //   [vist#0:0/hevc @ 0x55...] Decoding requested, but no decoder found for: hevc
+    // (CameraStream drops the "[tag] " prefix before it gets here.) The word
+    // "hevc" is the only actionable part of that line, and only if you already
+    // know which ffmpeg builds carry the decoder.
+    static const QRegularExpression missingDecoder(
+        QStringLiteral(R"re(no decoder found for:?\s*([A-Za-z0-9_]+))re"));
+    const QRegularExpressionMatch match = missingDecoder.match(line);
+    if (!match.hasMatch())
+        return line;
+    return QStringLiteral(
+               "this ffmpeg has no %1 decoder — set the camera to H.264 or install a "
+               "full ffmpeg (RPM Fusion)")
+        .arg(match.captured(1).toUpper());
+}
+
+bool StreamArgs::isGenericWrapper(const QString &line)
+{
+    // Only the two errno-shaped tails are generic. "Error opening output file
+    // /x.png: Permission denied" is a real cause and must be shown.
+    if (!line.startsWith(QLatin1String("Error opening output file")))
+        return false;
+    return line.contains(QLatin1String("Invalid argument"))
+        || line.contains(QLatin1String("Nothing was written"));
+}
+
+QString StreamArgs::pickFailureLine(const QStringList &lines)
+{
+    QString last;
+    QString lastAny;
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty())
+            continue;
+        lastAny = line;
+        const QString explained = explainFailure(line);
+        if (explained != line)
+            return explained;
+        if (!isGenericWrapper(line))
+            last = line;
+    }
+    // A batch made only of wrappers still needs one line to show.
+    return last.isEmpty() ? lastAny : last;
+}

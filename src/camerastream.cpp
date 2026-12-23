@@ -392,8 +392,18 @@ void CameraStream::processStderrLine(const QString &rawLine)
             break;
         }
     }
+    // "Decoding requested, but no decoder found for: hevc" names the codec and
+    // never the fix; this is the one ffmpeg build difference (Fedora's
+    // ffmpeg-free carries an H.264 decoder but no HEVC one) a camera can walk
+    // into, so the tile says what to do instead of echoing it.
+    line = StreamArgs::explainFailure(line);
     if (line.size() > 180)
         line = line.left(177) + QStringLiteral("…");
+    // ffmpeg follows the real cause with a bare "Error opening output files:
+    // Invalid argument"; letting it through would replace the diagnosis above --
+    // which is how "no decoder found for: hevc" was being lost.
+    if (StreamArgs::isGenericWrapper(line) && !m_stderrLine.isEmpty())
+        return;
     m_stderrLine = line;
     // Warnings while the picture is fine are not status: showing them would make
     // a working camera look broken. They only become the detail text when the

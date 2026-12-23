@@ -612,6 +612,59 @@ private slots:
         QCOMPARE(Cli::check(store, 2, false), 1);
         QVERIFY(text.read().contains(QStringLiteral("fail")));
     }
+
+    void explainFailureNamesTheMissingDecoder()
+    {
+        // Captured from Fedora 45's ffmpeg-free 9.0.3 decoding an HEVC file:
+        //   [vist#0:0/hevc @ 0x55...] Decoding requested, but no decoder found for: hevc
+        // CameraStream drops the "[tag] " prefix first, so this is the line it
+        // hands over. The point is that the tile stops echoing a codec name and
+        // says what to install instead.
+        const QString explained = StreamArgs::explainFailure(
+            QStringLiteral("Decoding requested, but no decoder found for: hevc"));
+        QVERIFY(explained.contains(QStringLiteral("HEVC")));
+        QVERIFY(explained.contains(QStringLiteral("H.264")));
+        QVERIFY(explained.contains(QStringLiteral("RPM Fusion")));
+
+        // Everything else passes through untouched: this is a diagnosis for one
+        // build difference, not a log filter.
+        const QStringList passthrough{
+            QStringLiteral("Connection refused"),
+            QStringLiteral("401 Unauthorized"),
+            QStringLiteral("Error opening input files: Invalid argument"),
+        };
+        for (const QString &line : passthrough)
+            QCOMPARE(StreamArgs::explainFailure(line), line);
+    }
+
+    void pickFailureLinePrefersTheCauseOverTheWrapper()
+    {
+        // Exactly what ffmpeg-free prints for a stream it cannot decode: the
+        // actionable line first, then a bare wrapper. Taking the last line threw
+        // the diagnosis away, in the tile and in `huru-cam probe` alike.
+        const QStringList captured{
+            QStringLiteral("Decoding requested, but no decoder found for: hevc"),
+            QStringLiteral("Error opening output files: Invalid argument"),
+        };
+        const QString picked = StreamArgs::pickFailureLine(captured);
+        QVERIFY(picked.contains(QStringLiteral("HEVC")));
+        QVERIFY(!picked.contains(QStringLiteral("Invalid argument")));
+
+        // A batch of nothing but wrappers still has to say something.
+        QCOMPARE(StreamArgs::pickFailureLine({QStringLiteral("Error opening output files: Invalid argument")}),
+                 QStringLiteral("Error opening output files: Invalid argument"));
+
+        // An ordinary failure is not swallowed by the rule.
+        QCOMPARE(StreamArgs::pickFailureLine({QStringLiteral("Opening 'rtsp://cam/x' for reading"),
+                                              QStringLiteral("Error opening input files: Connection refused")}),
+                 QStringLiteral("Error opening input files: Connection refused"));
+
+        QVERIFY(StreamArgs::isGenericWrapper(
+            QStringLiteral("Error opening output files: Invalid argument")));
+        QVERIFY(!StreamArgs::isGenericWrapper(
+            QStringLiteral("Error opening output file /x.png: Permission denied")));
+        QVERIFY(!StreamArgs::isGenericWrapper(QStringLiteral("Connection timed out")));
+    }
 };
 
 QTEST_MAIN(HuruCamTests)
