@@ -13,6 +13,7 @@
 #include <QUrl>
 
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -148,9 +149,15 @@ ProbeResult probeUrl(const QString &url, const QString &transport, int timeoutSe
 // One probe on a pool thread. The pool gives the blocking QProcess waits a
 // proper Qt thread (event dispatcher and all); the task itself owns nothing
 // but its own result slot.
+//
+// The results live in a std::vector, not a QVector/QList: four of these run at
+// once and each writes its own element, and Qt's containers are not thread-safe
+// for concurrent writes (every non-const element access runs the implicit-share
+// detach path). std::vector has no such machinery, so element-wise writes from
+// distinct threads are the plain memory operations they look like.
 class ProbeTask : public QRunnable {
 public:
-    ProbeTask(QVector<ProbeResult> *results, int row, Camera camera, int timeoutSeconds)
+    ProbeTask(std::vector<ProbeResult> *results, int row, Camera camera, int timeoutSeconds)
         : m_results(results), m_row(row), m_camera(std::move(camera)),
           m_timeoutSeconds(timeoutSeconds)
     {
@@ -158,14 +165,15 @@ public:
 
     void run() override
     {
+        ProbeResult &slot = (*m_results)[static_cast<size_t>(m_row)];
         if (!m_camera.configured())
-            (*m_results)[m_row].error = QObject::tr("no url configured");
+            slot.error = QObject::tr("no url configured");
         else
-            (*m_results)[m_row] = probeUrl(m_camera.url, m_camera.transport, m_timeoutSeconds);
+            slot = probeUrl(m_camera.url, m_camera.transport, m_timeoutSeconds);
     }
 
 private:
-    QVector<ProbeResult> *m_results;
+    std::vector<ProbeResult> *m_results;
     int m_row;
     Camera m_camera;
     int m_timeoutSeconds;
@@ -308,10 +316,10 @@ int Cli::check(CameraStore &store, int timeoutSeconds, bool json)
     // the default 8 s timeout took ~99 s for a `check` whose whole job is to
     // answer quickly. Each worker owns its own QProcess and only writes its
     // own result slot; output order stays the config order.
-    QVector<ProbeResult> results(cameras.size());
-    constexpr int kCheckParallelism = 4;
-    for (int first = 0; first < cameras.size(); first += kCheckParallelism) {
-        const int last = qMin(cameras.size(), first + kCheckParallelism);
+    std::vector<ProbeResult> results(static_cast<size_t>(cameras.size()));
+    constexpr int kProbesPerBatch = 4;
+    for (int first = 0; first < cameras.size(); first += kProbesPerBatch) {
+        const int last = qMin(cameras.size(), first + kProbesPerBatch);
         for (int row = first; row < last; ++row)
             QThreadPool::globalInstance()->start(
                 new ProbeTask(&results, row, cameras.at(row), timeoutSeconds));
@@ -322,7 +330,7 @@ int Cli::check(CameraStore &store, int timeoutSeconds, bool json)
     QTextStream out(stdout);
     for (int row = 0; row < cameras.size(); ++row) {
         const Camera &camera = cameras.at(row);
-        const ProbeResult &result = results.at(row);
+        const ProbeResult &result = results[static_cast<size_t>(row)];
         // A slot with no address is not an unreachable camera. The default
         // config seeds two empty slots, so counting them as failures made
         // `check` exit 1 forever -- and its exit code is the whole contract a
