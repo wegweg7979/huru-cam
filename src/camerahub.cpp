@@ -348,11 +348,9 @@ void CameraHub::wireRow(int row)
     connect(stream, &CameraStream::statsChanged, this, [this, rowIndex] {
         emit dataChanged(rowIndex, rowIndex, {FpsRole, ResolutionRole});
     });
-    connect(stream, &CameraStream::nameChanged, this, [this, rowIndex] {
-        emit dataChanged(rowIndex, rowIndex, {NameRole});
-    });
     // The URL can only change through apply(), which resets the model, so no
-    // role update is needed for it.
+    // role update is needed for it -- and neither is one for the name, which is
+    // fixed for the life of a stream (a renamed camera gets a fresh stream).
 }
 
 void CameraHub::updateLiveCount()

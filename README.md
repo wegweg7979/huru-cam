@@ -110,6 +110,10 @@ wait for them to come back. A slot you have not filled in yet is reported as
 `unused` (JSON: `configured: false`, `status: "unused"`) and is never a failure —
 `check` on a fresh install exits 0.
 
+Every `--json` output shows a camera's URL with its password redacted, and the
+commands only read the config: `list`, `probe` and `check` never create
+`cameras.toml` (opening the window is what seeds it).
+
 ## Testing without a camera
 
 Any ffmpeg input works as a camera URL, so a test pattern stands in for hardware:

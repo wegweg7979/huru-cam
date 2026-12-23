@@ -192,7 +192,8 @@ QString describe(const ProbeResult &result)
 
 int Cli::list(CameraStore &store, bool json)
 {
-    const QVector<Camera> cameras = store.load();
+    // read(), not load(): a query must not seed a config file as a side effect.
+    const QVector<Camera> cameras = store.read();
     if (!store.lastError().isEmpty()) {
         QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
         return 2;
@@ -247,7 +248,7 @@ int Cli::probe(CameraStore &store, const QString &target, const QString &transpo
     bool isIndex = false;
     const int row = url.toInt(&isIndex);
     if (isIndex) {
-        const QVector<Camera> cameras = store.load();
+        const QVector<Camera> cameras = store.read();
         if (!store.lastError().isEmpty()) {
             QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
             return 2;
@@ -305,10 +306,19 @@ int Cli::probe(CameraStore &store, const QString &target, const QString &transpo
 
 int Cli::check(CameraStore &store, int timeoutSeconds, bool json)
 {
-    const QVector<Camera> cameras = store.load();
+    const QVector<Camera> cameras = store.read();
     if (!store.lastError().isEmpty()) {
         QTextStream(stderr) << "error: " << store.lastError() << Qt::endl;
         return 2;
+    }
+    if (cameras.isEmpty()) {
+        // No config at all (the CLI never seeds one). Nothing is unreachable, so
+        // the exit code stays 0 and the output says why it is empty.
+        if (json)
+            QTextStream(stdout) << "[]" << Qt::endl;
+        else
+            QTextStream(stdout) << "(no cameras configured)" << Qt::endl;
+        return 0;
     }
     int failures = 0;
 

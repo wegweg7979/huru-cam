@@ -560,6 +560,37 @@ private slots:
         QCOMPARE(stream.state(), QStringLiteral("stopped"));
     }
 
+    void cliQueriesDoNotSeedAConfig()
+    {
+        // A read-only query run by cron -- or by another user whose HOME has no
+        // huru-cam in it -- must not create the camera file. Only the window
+        // seeds it, through load().
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("cfg/cameras.toml");
+        CameraStore store(path);
+
+        StdoutCapture listText(dir.filePath("list.txt"));
+        QCOMPARE(Cli::list(store, false), 0);
+        QVERIFY(listText.read().contains(QStringLiteral("(no cameras configured)")));
+        QVERIFY(!QFileInfo::exists(path));
+
+        StdoutCapture checkText(dir.filePath("check.txt"));
+        QCOMPARE(Cli::check(store, 2, false), 0);
+        QVERIFY(checkText.read().contains(QStringLiteral("(no cameras configured)")));
+        QVERIFY(!QFileInfo::exists(path));
+
+        StdoutCapture checkJson(dir.filePath("check.json"));
+        QCOMPARE(Cli::check(store, 2, true), 0);
+        QCOMPARE(checkJson.read().trimmed(), QStringLiteral("[]"));
+        QVERIFY(!QFileInfo::exists(path));
+
+        // The window's own path still seeds, which is what makes the two empty
+        // slots survive a restart.
+        QCOMPARE(store.load().size(), 2);
+        QVERIFY(QFileInfo::exists(path));
+    }
+
     void hubDestroysReplacedStreamsOnlyAfterTheReset()
     {
         // ~CameraStream terminates its ffmpeg child and waits for the exit. Doing

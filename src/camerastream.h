@@ -19,8 +19,11 @@
 // explicit and the reconnect is a backoff rather than a single retry.
 class CameraStream : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString name READ name NOTIFY nameChanged)
-    Q_PROPERTY(QString url READ url NOTIFY urlChanged)
+    // Read, not watched: a stream's camera is set once, before the tile that
+    // shows it exists (the hub reuses the stream when the camera did not
+    // change), so there is nothing to notify. No NOTIFY on purpose.
+    Q_PROPERTY(QString name READ name)
+    Q_PROPERTY(QString url READ url)
     // idle | connecting | live | retrying | stopped
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
     Q_PROPERTY(QString detail READ detail NOTIFY detailChanged)
@@ -66,8 +69,6 @@ public slots:
     void restart();
 
 signals:
-    void nameChanged();
-    void urlChanged();
     void stateChanged();
     void detailChanged();
     void statsChanged();
@@ -110,7 +111,6 @@ private:
     QTimer m_killTimer;
 
     int m_attempt = 0;
-    int m_retryDelayMs = 0;
     // When the current run first went live (on m_clock's scale), or -1. The
     // retry ladder only resets after the stream has been stable this long --
     // one stray frame must not teach a flapping camera to hammer us at 2 s.

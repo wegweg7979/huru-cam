@@ -145,16 +145,24 @@ QVector<Camera> CameraStore::defaults()
 
 QVector<Camera> CameraStore::load()
 {
-    m_lastError.clear();
-
     if (!QFileInfo::exists(m_path)) {
         // First run. Seeding the file is what makes the empty slots survive a
         // restart, and it puts the format in front of the user once, where it can
-        // be edited by hand.
+        // be edited by hand. Only the window does this -- read() is the CLI's.
+        m_lastError.clear();
         const QVector<Camera> seeded = defaults();
         save(seeded);
         return seeded;
     }
+    return read();
+}
+
+QVector<Camera> CameraStore::read()
+{
+    m_lastError.clear();
+
+    if (!QFileInfo::exists(m_path))
+        return {};
 
     if (QFileInfo(m_path).isDir()) {
         // Checked explicitly: QFile can open a directory read-only on Linux

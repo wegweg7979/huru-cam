@@ -104,6 +104,5 @@ private:
     // preserve it: an unchanged stream is left entirely alone, and a fresh
     // one is only started when this is set.
     bool m_running = true;
-    int m_liveCount = 0;
     int m_lastLiveCount = -1;
 };

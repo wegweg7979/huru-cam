@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls.Material
 import HuruCam 1.0
 
 // One camera: the picture, a name, and the state of the stream. Everything here

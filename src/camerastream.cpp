@@ -171,14 +171,11 @@ QString CameraStream::resolution() const
 
 void CameraStream::configure(const Camera &camera)
 {
-    const bool nameChangedNow = camera.name != m_camera.name;
-    const bool urlChangedNow = camera.url != m_camera.url;
+    // Only called on a stream that is not serving anything yet: the hub reuses a
+    // stream whose camera did not change, and creates a new one when it did. The
+    // stop() keeps that contract safe for a caller that reuses an object anyway.
     stop();
     m_camera = camera;
-    if (nameChangedNow)
-        emit nameChanged();
-    if (urlChangedNow)
-        emit urlChanged();
 }
 
 void CameraStream::start()
@@ -431,7 +428,6 @@ void CameraStream::onFrame(const QImage &frame)
         return;
 
     m_lastFrame = frame;
-    m_retryDelayMs = 0;
 
     const qint64 now = m_clock.isValid() ? m_clock.elapsed() : 0;
     if (m_liveSinceMs < 0)
@@ -484,16 +480,16 @@ void CameraStream::scheduleRetry(const QString &why)
     emit statsChanged();
 
     ++m_attempt;
-    m_retryDelayMs = retryDelayMs(m_attempt);
+    const int delayMs = retryDelayMs(m_attempt);
     m_liveSinceMs = -1;
 
     setState(State::Retrying);
-    const int retrySeconds = qMax(1, int(qRound(m_retryDelayMs / 1000.0)));
+    const int retrySeconds = qMax(1, int(qRound(delayMs / 1000.0)));
     const QString line = why.trimmed().isEmpty()
         ? tr("no signal — retrying in %1 s").arg(retrySeconds)
         : tr("%1 — retrying in %2 s").arg(why).arg(retrySeconds);
     setDetail(line);
-    m_retryTimer.start(m_retryDelayMs);
+    m_retryTimer.start(delayMs);
 }
 
 void CameraStream::clearFrame()

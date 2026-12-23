@@ -36,6 +36,12 @@ public:
     // place) cannot silently destroy the user's camera list.
     QVector<Camera> load();
 
+    // Reads the file and never writes one. This is what the CLI uses: a query
+    // (`list`, `probe 0`, `check`) from a cron job or another user must not create
+    // a config file as a side effect, and must not seed one either. Same error
+    // reporting as load().
+    QVector<Camera> read();
+
     // Why the last load() gave up on an existing file; empty when it read (or
     // seeded) fine.
     QString lastError() const { return m_lastError; }

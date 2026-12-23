@@ -13,9 +13,13 @@ CameraView::CameraView(QQuickItem *parent)
 
 void CameraView::setFrame(const QImage &frame)
 {
+    const bool hadFrame = !m_image.isNull();
     m_image = frame;
     update();
-    emit hasFrameChanged();
+    // 15 frames a second per camera: a notify per frame would wake every binding
+    // that asked, for a value that only ever flips between "picture" and "none".
+    if (hadFrame != !m_image.isNull())
+        emit hasFrameChanged();
 }
 
 void CameraView::clear()
