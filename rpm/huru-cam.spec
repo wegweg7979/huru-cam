@@ -11,7 +11,7 @@
 # itself when ffmpeg is not installed, so the build never depends on it.
 
 Name:           huru-cam
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        A small wall for RTSP security cameras
 
@@ -96,6 +96,17 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/huru-cam.desktop
 %{_datadir}/applications/huru-cam.desktop
 
 %changelog
+* Fri Dec 25 2026 wegweg7979 <diode-crumble-0h@icloud.com> - 0.1.1-1
+- `check` ignores unused camera slots: a fresh install with two empty slots no
+  longer exits 1 forever; an empty slot reports "unused"/`configured: false`
+  and is never a failure. The CLI never seeds or rewrites cameras.toml.
+- A missing ffmpeg decoder (HEVC on ffmpeg-free) is named in the tile and in
+  `probe` instead of echoing ffmpeg's wrapper error.
+- Parallel probes no longer write a QVector from several threads; teardown and
+  stream replacement order fixed; dead state and signals removed.
+- Tests: 29, covering the CLI faces and a real ffmpeg decode (skipped when
+  ffmpeg is absent so a COPR chroot stays green).
+
 * Sun Dec 06 2026 wegweg7979 <diode-crumble-0h@icloud.com> - 0.1.0-1
 - First release: the camera wall (two tiles, solo/fullscreen, snapshots to
   ~/Pictures/HuruCam), the camera editor and its 0600 TOML, the reconnect ladder,

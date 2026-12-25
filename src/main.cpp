@@ -34,7 +34,7 @@ namespace {
 // instead of a literal here drifting from the RPM's Version: line. The
 // fallback only serves an ad-hoc compile of this file outside CMake.
 #ifndef HURUCAM_VERSION
-#define HURUCAM_VERSION "0.1.0"
+#define HURUCAM_VERSION "0.1.1"
 #endif
 
 // The class is chosen from argv BEFORE anything is constructed: a
